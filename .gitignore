@@ -96,3 +96,5 @@ local_scripts
 
 # Nix
 result
+CMakeFiles
+CMakeCache.txt
