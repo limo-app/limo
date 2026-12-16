@@ -308,6 +308,69 @@
         </layout>
        </item>
        <item>
+        <layout class="QHBoxLayout" name="horizontalLayout_language">
+         <item>
+          <widget class="QLabel" name="language_label">
+           <property name="text">
+            <string>Language:</string>
+           </property>
+          </widget>
+         </item>
+         <item>
+          <widget class="QComboBox" name="language_box">
+           <property name="toolTip">
+            <string>Changing the language takes effect after restarting Limo.</string>
+           </property>
+           <item>
+            <property name="text">
+             <string>System default</string>
+            </property>
+           </item>
+           <item>
+            <property name="text">
+             <string>English</string>
+            </property>
+           </item>
+          </widget>
+         </item>
+        </layout>
+       </item>
+       <item>
+        <layout class="QHBoxLayout" name="horizontalLayout_theme">
+         <item>
+          <widget class="QLabel" name="theme_label">
+           <property name="text">
+            <string>Theme:</string>
+           </property>
+          </widget>
+         </item>
+         <item>
+          <widget class="QComboBox" name="theme_box">
+           <item>
+            <property name="text">
+             <string>System</string>
+            </property>
+           </item>
+           <item>
+            <property name="text">
+             <string>Light</string>
+            </property>
+           </item>
+           <item>
+            <property name="text">
+             <string>Dark</string>
+            </property>
+           </item>
+           <item>
+            <property name="text">
+             <string>High-contrast</string>
+            </property>
+           </item>
+          </widget>
+         </item>
+        </layout>
+       </item>
+       <item>
         <widget class="QCheckBox" name="show_warning_cb">
          <property name="text">
           <string>Show log on warning</string>
@@ -435,6 +498,70 @@
           <widget class="QPushButton" name="change_api_pw_button">
            <property name="text">
             <string>Change Password</string>
+           </property>
+          </widget>
+         </item>
+        </layout>
+       </item>
+       <item>
+        <layout class="QHBoxLayout" name="horizontalLayout_download_limit">
+         <item>
+          <widget class="QLabel" name="download_speed_limit_label">
+           <property name="text">
+            <string>Download speed limit:</string>
+           </property>
+          </widget>
+         </item>
+         <item>
+          <widget class="QSpinBox" name="download_speed_limit_box">
+           <property name="suffix">
+            <string> KB/s</string>
+           </property>
+           <property name="specialValueText">
+            <string>Unlimited</string>
+           </property>
+           <property name="minimum">
+            <number>0</number>
+           </property>
+           <property name="maximum">
+            <number>1000000</number>
+           </property>
+          </widget>
+         </item>
+        </layout>
+       </item>
+       <item>
+        <widget class="QCheckBox" name="experimental_modhub_cb">
+         <property name="toolTip">
+          <string>Experimental: lets &quot;Import Mod from URL&quot; download Farming Simulator ModHub links directly (scrapes the mod page; fragile and may break). The robust path is always to download the .zip in your browser and import the file.</string>
+         </property>
+         <property name="text">
+          <string>Enable experimental ModHub link import</string>
+         </property>
+        </widget>
+       </item>
+       <item>
+        <layout class="QHBoxLayout" name="horizontalLayout_github_token">
+         <item>
+          <widget class="QLabel" name="github_token_label">
+           <property name="toolTip">
+            <string>Optional GitHub Personal Access Token. Used only by &quot;Import Mod from URL&quot; for GitHub releases, to lift the unauthenticated 60-request/hour API rate limit. Leave empty to use the API anonymously.</string>
+           </property>
+           <property name="text">
+            <string>GitHub token (optional):</string>
+           </property>
+          </widget>
+         </item>
+         <item>
+          <widget class="QLineEdit" name="github_token_field">
+           <property name="toolTip">
+            <string>Optional GitHub Personal Access Token (classic or fine-grained, no scopes required for public releases). Lifts the 60-request/hour anonymous rate limit on the URL importer.</string>
+           </property>
+           <property name="echoMode">
+            <enum>QLineEdit::PasswordEchoOnEdit</enum>
+           </property>
+           <property name="placeholderText">
+            <string>Leave empty to use GitHub anonymously</string>
            </property>
           </widget>
          </item>

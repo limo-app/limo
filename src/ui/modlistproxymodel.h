@@ -120,7 +120,8 @@ public:
    */
   std::vector<std::pair<QString, bool>> getTagFilters() const;
   /*!
-   * \brief Sets the string to use for filtering.
+   * \brief Sets the string to use for filtering. The string is matched case-insensitively
+   *  against a mod's name, tags and note, as well as its id (fork #205).
    * \param filter_string The new filter string.
    */
   void setFilterString(const QString& filter_string);
@@ -136,6 +137,17 @@ protected:
   bool lessThan(const QModelIndex& left, const QModelIndex& right) const override;
 
 private:
+  /*! \brief Re-applies the row filter. Uses the granular Qt 6.9+ API where
+   *  available, falling back to invalidateFilter() on older Qt 6. */
+  void reapplyRowFilter()
+  {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
+    beginFilterChange();
+    endFilterChange(QSortFilterProxyModel::Direction::Rows);
+#else
+    invalidateFilter();
+#endif
+  }
   /*! \brief Contains the sum of all currently active filter modes. */
   int filter_mode_ = 0;
   /*!

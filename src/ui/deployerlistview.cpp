@@ -2,99 +2,129 @@
 #include "deployerlistmodel.h"
 #include "deployerlistproxymodel.h"
 #include "modlistmodel.h"
-#include <QGuiApplication>
-
+#include "hotspot.h"
+#include "qmodelindexutils.h"
+#include <QApplication>
 
 DeployerListView::DeployerListView(QWidget* parent) : ModListView(parent)
 {
-  setEditTriggers(QAbstractItemView::NoEditTriggers);
+  setTreePosition(0);
+  QFile styleFile(":/styles/tablecellstyle.qss");
+  if(styleFile.open(QFile::ReadOnly | QFile::Text))
+    setStyleSheet(styleFile.readAll());
+  connect(this, &DeployerListView::expanded,
+          this, &DeployerListView::onExpanded);
+  connect(this, &DeployerListView::collapsed,
+          this, &DeployerListView::onCollapsed);
+}
+
+void DeployerListView::setModel(QAbstractItemModel* model)
+{
+  // Expansion state is stored in the source model and serialized in the config, so we need to restore it on each layout change
+  connect(model, &QAbstractItemModel::layoutChanged,
+          this, [this]() {
+            this->expandSeparators(this->rootIndex());
+          });
+  QTreeView::setModel(model);
+  connect(model, &QAbstractItemModel::modelReset, this, [this]() { expandSeparators(); });
 }
 
 void DeployerListView::mousePressEvent(QMouseEvent* event)
 {
+  drag_start_ = event->pos();
+  QTreeView::mousePressEvent(event);
   const auto index = indexAt(event->pos());
   const int event_row = index.row();
-  const int prev_row = selectionModel()->currentIndex().row();
+  const auto prev_index = selectionModel()->currentIndex();
   selectionModel()->clearSelection();
-  const auto selection = QItemSelection(model()->index(event_row, 1),
-                                        model()->index(event_row, model()->columnCount() - 1));
+  auto leftIndex = model()->index(event_row, 0, index.parent());
+  auto rightIndex = model()->index(event_row, model()->columnCount() - 1, index.parent());
+  const auto selection = QItemSelection(leftIndex, rightIndex);
   selectionModel()->select(selection, QItemSelectionModel::Select);
-  selectionModel()->setCurrentIndex(model()->index(event_row, 1),
+  selectionModel()->setCurrentIndex(model()->index(event_row, 0, index.parent()),
                                     QItemSelectionModel::NoUpdate);
-  updateMouseDownRow(event_row);
-  updateRow(prev_row);
+  updateMouseDownRow(index);
+  updateRow(prev_index);
+}
+
+void DeployerListView::mouseMoveEvent(QMouseEvent* event)
+{
+  const auto index = indexAt(event->pos());
+  if(event->buttons().testFlag(Qt::LeftButton) && enable_drag_reorder_ &&
+     mouse_down_.isValid() && (event->pos() - drag_start_).manhattanLength() >= QApplication::startDragDistance())
+  {
+    setCursor(Qt::ClosedHandCursor);
+    is_in_drag_drop_ = true;
+  }
+  int mouse_row_region_curr = ROW_REGION.NONE;
+  auto rect = visualRect(indexAt(event->pos()));
+
+  auto rowHeight = rect.bottom() - rect.top();
+  if(inHotspot(rect, event->pos()))
+    mouse_row_region_curr = ROW_REGION.HOTSPOT;
+  else if(event->pos().y() < rect.top() + rowHeight / 2)
+    mouse_row_region_curr = ROW_REGION.UPPER;
+  else if(event->pos().y() > rect.top() + rowHeight / 2)
+    mouse_row_region_curr = ROW_REGION.LOWER;
+
+  if(mouse_row_region_curr != mouse_row_region)
+  {
+    mouse_row_region = mouse_row_region_curr;
+    if(is_in_drag_drop_)
+    {
+      for (const auto i : {
+        indexAbove(indexAbove(index)),
+        indexAbove(index),
+        index,
+        indexBelow(index),
+        indexBelow(indexBelow(index)) }) {
+        updateRow(i);
+      }
+    }
+  }
+  updateMouseHoverRow(index);
 }
 
 void DeployerListView::mouseReleaseEvent(QMouseEvent* event)
 {
   const auto index = indexAt(event->pos());
-  const int event_row = index.row();
-  const int event_col = index.column();
-
-  const bool was_in_drag_drop_ = is_in_drag_drop_;
+  const bool dragging = is_in_drag_drop_;
   is_in_drag_drop_ = false;
   setCursor(Qt::ArrowCursor);
-  if(enable_drag_reorder_ && event_row > -1 && was_in_drag_drop_)
+  if(!dragging)
   {
-    int target_row = mouse_in_upper_half_of_row_ ? event_row : event_row + 1;
-    if(mouse_down_row_ < target_row)
-      target_row--;
-    target_row = std::min(target_row, model()->rowCount());
-    if(target_row != mouse_down_row_ && rowIndexIsValid(target_row) &&
-       rowIndexIsValid(mouse_down_row_))
-    {
-      const auto from_row = static_cast<DeployerListProxyModel*>(model())
-                              ->mapToSource(model()->index(mouse_down_row_, 0))
-                              .row();
-      const auto to_row = static_cast<DeployerListProxyModel*>(model())
-                            ->mapToSource(model()->index(target_row, 0))
-                            .row();
-      emit modMoved(from_row, to_row);
-      selectionModel()->setCurrentIndex(model()->index(target_row, 1),
-                                        QItemSelectionModel::SelectCurrent);
-      updateMouseDownRow(target_row);
-    }
-    else
-    {
-      updateRow(event_row);
-      updateRow(event_row - 1);
-      updateRow(event_row + 1);
-    }
+    QTreeView::mouseReleaseEvent(event);
+    return;
   }
-  if(event_row != mouse_down_row_)
-    updateMouseHoverRow(-1);
-  else if(event_col == DeployerListModel::status_col && event_row > -1 &&
-          event_row < model()->rowCount() && enable_buttons_ && !was_in_drag_drop_)
-  {
-    emit modStatusChanged(model()->data(index, ModListModel::mod_id_role).toInt(),
-                          !model()->data(index, DeployerListModel::mod_status_role).toBool());
-  }
-  //  QTableView::mouseReleaseEvent(event);
-}
 
-void DeployerListView::mouseMoveEvent(QMouseEvent* event)
-{
-  const int row = indexAt(event->pos()).row();
-  if(QGuiApplication::mouseButtons().testFlag(Qt::LeftButton) && enable_drag_reorder_ &&
-     mouse_down_row_ != -1)
+  if(!enable_drag_reorder_ || !index.isValid() || !mouse_down_.isValid())
+    return;
+  auto* proxy = static_cast<DeployerListProxyModel*>(model());
+  auto* source = static_cast<DeployerListModel*>(proxy->sourceModel());
+  const auto target = proxy->mapToSource(index).siblingAtColumn(0);
+  const QPersistentModelIndex moved = proxy->mapToSource(mouse_down_).siblingAtColumn(0);
+  if(!target.isValid() || !moved.isValid() || moved == target)
+    return;
+
+  const auto rect = visualRect(index);
+  const bool below = event->pos().y() > rect.center().y();
+  auto parent = target.parent();
+  int position = target.row() + (below ? 1 : 0);
+  if(source->isSeparator(target))
   {
-    setCursor(Qt::ClosedHandCursor);
-    is_in_drag_drop_ = true;
-  }
-  bool mouse_in_upper_half = true;
-  if(event->pos().y() > rowViewportPosition(row) + rowHeight(row) / 2)
-    mouse_in_upper_half = false;
-  if(mouse_in_upper_half != mouse_in_upper_half_of_row_)
-  {
-    mouse_in_upper_half_of_row_ = mouse_in_upper_half;
-    if(is_in_drag_drop_)
+    if(inHotspot(rect, event->pos()))
     {
-      updateRow(row);
-      updateRow(row - 1);
-      updateRow(row + 1);
+      parent = target;
+      position = source->rowCount(parent);
+    }
+    else if(below && isExpanded(index.siblingAtColumn(0)))
+    {
+      parent = target;
+      position = 0;
     }
   }
-  updateMouseHoverRow(row);
+  if(source->moveRow(moved.parent(), moved.row(), parent, position))
+    setCurrentIndex(proxy->mapFromSource(moved));
 }
 
 bool DeployerListView::enableDragReorder() const
@@ -105,4 +135,49 @@ bool DeployerListView::enableDragReorder() const
 void DeployerListView::setEnableDragReorder(bool enabled)
 {
   enable_drag_reorder_ = enabled;
+}
+
+void DeployerListView::mouseDoubleClickEvent(QMouseEvent* event)
+{
+  const auto index = indexAt(event->pos());
+  auto index_proxy = static_cast<DeployerListProxyModel*>(model())->mapToSource(index);
+  auto entry = qModelIndexToShared<TreeItem<DeployerEntry>>(index_proxy);
+  const int event_col = index.column();
+  if(event->button() == Qt::LeftButton
+    && event_col == DeployerListModel::name_col
+    && entry && entry->getData()->isSeparator)
+    edit(index);
+}
+
+void DeployerListView::onExpanded(const QModelIndex &index) {
+  auto index_proxy = static_cast<DeployerListProxyModel*>(model())->mapToSource(index);
+  auto entry = qModelIndexToShared<TreeItem<DeployerEntry>>(index_proxy);
+  if(entry)
+    entry->getData()->isExpanded = true;
+}
+
+void DeployerListView::onCollapsed(const QModelIndex &index) {
+  auto index_proxy = static_cast<DeployerListProxyModel*>(model())->mapToSource(index);
+  auto entry = qModelIndexToShared<TreeItem<DeployerEntry>>(index_proxy);
+  if(entry)
+    entry->getData()->isExpanded = false;
+}
+
+void DeployerListView::expandSeparators(const QModelIndex &index)
+{
+  bool shouldExpand = this->model()->data(
+    index, ModListModel::expansion_role).toBool();
+  if (shouldExpand) {
+    expand(index);
+  }
+
+  const int rowCount = model()->rowCount(index);
+  for (int row = 0; row < rowCount; ++row) {
+    const QModelIndex child = model()->index(row, 0, index);
+    if (!child.isValid())
+      break;
+    if (this->isExpanded(child))
+      continue;
+    expandSeparators(child);
+  }
 }

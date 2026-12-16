@@ -69,15 +69,17 @@ void BackupManager::addBackup(int target_id, const std::string& name, int source
     source_path = getBackupPath(target_id, source);
   else
     source_path = getBackupPath(target_id, target.active_members[cur_profile_]);
-  sfs::copy(source_path,
-            getBackupPath(target.path, target.backup_names.size()),
-            sfs::copy_options::recursive | sfs::copy_options::copy_symlinks);
+  // Use reflink (CoW clone) where the filesystem supports it, falling back to a regular
+  // recursive copy otherwise (limo-app/limo#232).
+  pu::reflinkOrCopy(source_path, getBackupPath(target.path, target.backup_names.size()));
   target.backup_names.push_back(name);
   updateSettings();
 }
 
 void BackupManager::removeTarget(int target_id)
 {
+  if(target_id < 0 || target_id >= targets_.size())
+    throw std::runtime_error(std::format("Invalid target id: {}", target_id));
   for(int backup = 0; backup < targets_[target_id].backup_names.size(); backup++)
   {
     if(backup == targets_[target_id].active_members[cur_profile_])
@@ -106,8 +108,6 @@ void BackupManager::removeBackup(int target_id, int backup_id, bool update_dirs)
 
   if(target.active_members[cur_profile_] == backup_id)
     setActiveBackup(target_id, backup_id == 0 ? 1 : 0);
-  for(int prof = 0; prof < num_profiles_; prof++)
-    target.active_members[prof] = 0;
   sfs::path backup_path = getBackupPath(target.path, backup_id);
   sfs::remove_all(backup_path);
   for(int i = backup_id + 1; i < target.backup_names.size(); i++)
@@ -117,6 +117,13 @@ void BackupManager::removeBackup(int target_id, int backup_id, bool update_dirs)
       sfs::rename(cur_path, getBackupPath(target.path, i - 1));
   }
   target.backup_names.erase(target.backup_names.begin() + backup_id);
+  for(auto& member : target.active_members)
+  {
+    if(member == backup_id)
+      member = 0;
+    else if(member > backup_id)
+      member--;
+  }
   if(update_dirs)
     updateSettings();
 }
@@ -129,15 +136,33 @@ void BackupManager::setActiveBackup(int target_id, int backup_id)
   auto& target = targets_[target_id];
   if(backup_id < 0 || backup_id >= target.backup_names.size())
     throw std::runtime_error(
-      std::format("Invalid backup id: {} for target: \"{}\"", target.target_name, backup_id));
-  int active_id = target.active_members[cur_profile_];
-  if(backup_id == active_id)
-    return;
-  sfs::rename(target.path, getBackupPath(target.path, active_id));
-  sfs::rename(getBackupPath(target.path, backup_id), target.path);
+      std::format("Invalid backup id: {} for target: \"{}\"", backup_id, target.target_name));
+  swapActiveBackup(target, target.active_members[cur_profile_], backup_id);
   target.active_members[cur_profile_] = backup_id;
-  target.cur_active_member = backup_id;
   updateSettings();
+}
+
+void BackupManager::swapActiveBackup(const BackupTarget& target, int active_id, int backup_id)
+{
+  if(active_id == backup_id)
+    return;
+  const sfs::path saved_active_path = getBackupPath(target.path, active_id);
+  const sfs::path new_active_path = getBackupPath(target.path, backup_id);
+  if(!sfs::exists(new_active_path))
+    throw std::runtime_error(std::format(
+      "Backup \"{}\" for target \"{}\" does not exist.", backup_id, target.target_name));
+  if(pu::exists(saved_active_path))
+    throw std::runtime_error("Backup already exists at " + saved_active_path.string());
+  pu::exchangePaths(target.path, new_active_path);
+  try
+  {
+    sfs::rename(new_active_path, saved_active_path);
+  }
+  catch(...)
+  {
+    pu::exchangePaths(target.path, new_active_path);
+    throw;
+  }
 }
 
 void BackupManager::setProfile(int profile)
@@ -151,27 +176,36 @@ void BackupManager::setProfile(int profile)
                   profile,
                   num_profiles_));
 
-  for(int target_id = 0; target_id < targets_.size(); target_id++)
+  size_t switched = 0;
+  try
   {
-    auto& target = targets_[target_id];
-    int old_id = target.active_members[cur_profile_];
-    int new_id = target.active_members[profile];
-    if(old_id == new_id)
-      continue;
-    setActiveBackup(target_id, new_id);
-    target.active_members[cur_profile_] = old_id;
+    for(const auto& target : targets_)
+    {
+      swapActiveBackup(target, target.active_members[cur_profile_], target.active_members[profile]);
+      switched++;
+    }
+  }
+  catch(...)
+  {
+    while(switched > 0)
+    {
+      const auto& target = targets_[--switched];
+      swapActiveBackup(target, target.active_members[profile], target.active_members[cur_profile_]);
+    }
+    throw;
   }
   cur_profile_ = profile;
 }
 
 void BackupManager::addProfile(int source)
 {
+  const bool copy_profile = source >= 0 && source < num_profiles_;
   num_profiles_++;
   if(cur_profile_ < 0 || cur_profile_ >= num_profiles_)
     cur_profile_ = 0;
   for(auto& target : targets_)
   {
-    int active_id = source >= 0 && source < num_profiles_ ? target.active_members[source] : 0;
+    int active_id = copy_profile ? target.active_members[source] : 0;
     target.active_members.push_back(active_id);
   }
   updateSettings();
@@ -185,13 +219,19 @@ void BackupManager::removeProfile(int profile)
                   profile,
                   num_profiles_));
 
+  // If the currently active profile is being removed, switch away from it *before* erasing its
+  // per-target entries. Erasing first would leave cur_profile_ pointing at a now-deleted slot,
+  // and the subsequent setProfile() would read target.active_members[cur_profile_] out of bounds.
+  if(profile == cur_profile_ && num_profiles_ > 1)
+    setProfile(profile == 0 ? 1 : 0);
+
   num_profiles_--;
   for(auto& target : targets_)
     target.active_members.erase(target.active_members.begin() + profile);
-  if(profile == cur_profile_)
-    setProfile(0);
+  if(num_profiles_ <= 0)
+    cur_profile_ = -1;
   else if(cur_profile_ > profile)
-    setProfile(cur_profile_ - 1);
+    cur_profile_--;
   updateSettings();
 }
 
@@ -216,30 +256,34 @@ int BackupManager::getNumTargets()
 
 int BackupManager::getNumBackups(int target_id)
 {
-  return targets_[target_id].backup_names.size();
+  return targets_.at(target_id).backup_names.size();
 }
 
 void BackupManager::setBackupName(int target_id, int backup_id, const std::string& name)
 {
-  targets_[target_id].backup_names[backup_id] = name;
+  targets_.at(target_id).backup_names.at(backup_id) = name;
   updateSettings();
 }
 
 void BackupManager::setBackupTargetName(int target_id, const std::string& name)
 {
-  targets_[target_id].target_name = name;
+  targets_.at(target_id).target_name = name;
   updateSettings();
 }
 
 void BackupManager::overwriteBackup(int target_id, int source_backup, int dest_backup)
 {
-  if(source_backup == dest_backup)
-    return;
   const auto source_path = getBackupPath(target_id, source_backup);
   const auto dest_path = getBackupPath(target_id, dest_backup);
-  sfs::remove_all(dest_path);
-  sfs::copy(
-    source_path, dest_path, sfs::copy_options::recursive | sfs::copy_options::overwrite_existing);
+  if(source_backup == dest_backup)
+    return;
+  const pu::TemporaryDirectory temp(dest_path.parent_path());
+  const auto replacement = temp.path / "backup";
+  pu::reflinkOrCopy(source_path, replacement);
+  if(pu::exists(dest_path))
+    pu::exchangePaths(replacement, dest_path);
+  else
+    sfs::rename(replacement, dest_path);
 }
 
 void BackupManager::setLog(const std::function<void(Log::LogLevel, const std::string&)>& new_log)
@@ -281,7 +325,17 @@ void BackupManager::updateDirectories(int target_id)
       extension.replace(0, 1, "");
     if(extension.find_first_not_of("0123456789") != extension.npos)
       continue;
-    int id = std::stoi(extension);
+    int id;
+    try
+    {
+      id = std::stoi(extension);
+    }
+    catch(const std::exception&)
+    {
+      // Un-parseable or overflowing ids are treated as unknown backups and moved aside.
+      extra_dirs.push_back(dir_entry.path());
+      continue;
+    }
     if(id >= targets_[target_id].backup_names.size() ||
        id == targets_[target_id].active_members[cur_profile_])
       extra_dirs.push_back(dir_entry.path());
@@ -368,11 +422,13 @@ void BackupManager::updateSettings()
 
 void BackupManager::writeSettings(const sfs::path& path, const Json::Value& settings) const
 {
-  std::ofstream file(path, std::fstream::binary);
-  if(!file.is_open())
-    throw std::runtime_error("Error: Could not write to \"" + path.string() + "\".");
+  const pu::TemporaryDirectory temp(path.parent_path());
+  const auto pending = temp.path / "settings.json";
+  std::ofstream file(pending, std::fstream::binary);
+  file.exceptions(std::ios::failbit | std::ios::badbit);
   file << settings;
   file.close();
+  sfs::rename(pending, path);
 }
 
 Json::Value BackupManager::readSettings(const sfs::path& path) const
@@ -405,8 +461,11 @@ sfs::path BackupManager::getBackupPath(const sfs::path& path, int backup) const
 
 sfs::path BackupManager::getBackupPath(int target, int backup) const
 {
-  sfs::path file_path = targets_[target].path;
-  if(targets_[target].active_members[cur_profile_] == backup)
+  const auto& info = targets_.at(target);
+  if(backup < 0 || backup >= info.backup_names.size())
+    throw std::runtime_error(std::format("Invalid backup id: {} for target: {}", backup, target));
+  const auto& file_path = info.path;
+  if(info.active_members.at(cur_profile_) == backup)
     return file_path;
   return getBackupPath(file_path, backup);
 }

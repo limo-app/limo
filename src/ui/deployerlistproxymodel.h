@@ -132,6 +132,17 @@ public:
   void setFilterString(const QString& filter_string);
 
 private:
+  /*! \brief Re-applies the row filter. Uses the granular Qt 6.9+ API where
+   *  available, falling back to invalidateFilter() on older Qt 6. */
+  void reapplyRowFilter()
+  {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
+    beginFilterChange();
+    endFilterChange(QSortFilterProxyModel::Direction::Rows);
+#else
+    invalidateFilter();
+#endif
+  }
   /*! \brief Contains the sum of all currently active filter modes. */
   int filter_mode_ = 0;
   /*! \brief Contains all mod ids to be shown when the conflicts filter is active. */
@@ -145,8 +156,9 @@ private:
   std::map<int, int> conflict_groups_;
   /*! \brief Id of the conflict group that contains mods without conflicts. */
   int no_conflict_group_ = 0;
-  /*! \brief For every displayed row: The text color used. */
-  std::vector<QBrush> row_text_colors_;
+  /*! \brief Maps mod ids to the text color used for their row. Keyed by mod id (rather
+   *  than proxy row) so lookups remain correct even if rows shift after filtering. */
+  std::map<int, QBrush> mod_text_colors_;
   /*! \brief Used to display to total number of rows. */
   QLabel* row_count_label_;
   /*! \brief String used to filter rows. */

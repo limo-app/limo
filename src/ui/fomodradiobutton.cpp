@@ -12,13 +12,23 @@ FomodRadioButton::FomodRadioButton(const QString& text,
   setText(text);
 }
 
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+void FomodRadioButton::enterEvent(QEnterEvent* event)
+#else
 void FomodRadioButton::enterEvent(QEvent* event)
+#endif
 {
   description_label_->setText(description_);
   QPixmap pixmap(image_path_);
   if(!pixmap.isNull())
-    image_label_->setPixmap(
-      pixmap.scaled({ std::min(512, pixmap.width()), pixmap.height() }, Qt::KeepAspectRatio));
+  {
+    // Fix limo-app/limo#97: scale to the label's actual size rather than a fixed
+    // 512 px cap so the preview fills the available info-panel space.
+    QSize target = image_label_->size();
+    if(!target.isValid() || target.isEmpty())
+      target = { 512, 512 };
+    image_label_->setPixmap(pixmap.scaled(target, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+  }
   else
     image_label_->setPixmap(pixmap);
   QRadioButton::enterEvent(event);

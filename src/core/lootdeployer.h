@@ -18,6 +18,30 @@
 class LootDeployer : public PluginDeployer
 {
 public:
+  /*! \brief Severity of a \ref PluginMessage, mirroring loot::MessageType. */
+  enum class MessageSeverity
+  {
+    /*! \brief Informational note (loot 'say'). */
+    say,
+    /*! \brief Warning the user may wish to act on (loot 'warn'). */
+    warn,
+    /*! \brief Error requiring user action (loot 'error'). */
+    error
+  };
+
+  /*!
+   * \brief Holds a single LOOT message or warning attached to a plugin.
+   */
+  struct PluginMessage
+  {
+    /*! \brief File name of the plugin the message belongs to. */
+    std::string plugin_name;
+    /*! \brief Severity of the message. */
+    MessageSeverity severity = MessageSeverity::say;
+    /*! \brief Human readable message text. */
+    std::string text;
+  };
+
   /*!
    * \brief Loads plugins and identifies the app type to be managed.
    * \param source_path Path to the directory containing installed plugins.
@@ -36,26 +60,26 @@ public:
   /*! \brief Maps game type to a URL pointing to the masterlist.yaml for that type. */
   static inline const std::map<loot::GameType, std::string> DEFAULT_LIST_URLS = {
     { loot::GameType::fo3,
-      "https://raw.githubusercontent.com/loot/fallout3/v0.21/masterlist.yaml" },
+      "https://raw.githubusercontent.com/loot/fallout3/v0.29/masterlist.yaml" },
     { loot::GameType::fo4,
-      "https://raw.githubusercontent.com/loot/fallout4/v0.21/masterlist.yaml" },
+      "https://raw.githubusercontent.com/loot/fallout4/v0.29/masterlist.yaml" },
     { loot::GameType::fo4vr,
       "https://raw.githubusercontent.com/loot/fallout4vr/v0.21/masterlist.yaml" },
     { loot::GameType::fonv,
-      "https://raw.githubusercontent.com/loot/falloutnv/v0.21/masterlist.yaml" },
+      "https://raw.githubusercontent.com/loot/falloutnv/v0.29/masterlist.yaml" },
     // there is no dedicated OpenMW masterlist, so we use the morrowind one
     { loot::GameType::openmw,
-      "https://raw.githubusercontent.com/loot/morrowind/v0.21/masterlist.yaml" },
+      "https://raw.githubusercontent.com/loot/morrowind/v0.29/masterlist.yaml" },
     { loot::GameType::starfield,
-      "https://raw.githubusercontent.com/loot/starfield/v0.21/masterlist.yaml" },
+      "https://raw.githubusercontent.com/loot/starfield/v0.29/masterlist.yaml" },
     { loot::GameType::tes3,
-      "https://raw.githubusercontent.com/loot/morrowind/v0.21/masterlist.yaml" },
+      "https://raw.githubusercontent.com/loot/morrowind/v0.29/masterlist.yaml" },
     { loot::GameType::tes4,
-      "https://raw.githubusercontent.com/loot/oblivion/v0.21/masterlist.yaml" },
+      "https://raw.githubusercontent.com/loot/oblivion/v0.29/masterlist.yaml" },
     { loot::GameType::tes5,
-      "https://raw.githubusercontent.com/loot/skyrim/v0.21/masterlist.yaml" },
+      "https://raw.githubusercontent.com/loot/skyrim/v0.29/masterlist.yaml" },
     { loot::GameType::tes5se,
-      "https://raw.githubusercontent.com/loot/skyrimse/v0.21/masterlist.yaml" },
+      "https://raw.githubusercontent.com/loot/skyrimse/v0.29/masterlist.yaml" },
     { loot::GameType::tes5vr,
       "https://raw.githubusercontent.com/loot/skyrimvr/v0.21/masterlist.yaml" }
   };
@@ -63,7 +87,7 @@ public:
   static inline std::map<loot::GameType, std::string> LIST_URLS;
   /*! \brief Default URL used to download the masterlist prelude. */
   static inline const std::string DEFAULT_PRELUDE_URL =
-    "https://raw.githubusercontent.com/loot/prelude/v0.21/prelude.yaml";
+    "https://raw.githubusercontent.com/loot/prelude/v0.29/prelude.yaml";
   /*! \brief URL actually used to download the prelude.yaml file. Has to be initialized. */
   static inline std::string PRELUDE_URL;
 
@@ -113,6 +137,136 @@ public:
    * \return The tag names mapped to how many plugins of that tag exist.
    */
   virtual std::map<std::string, int> getAutoTagMap() override;
+  /*!
+   * \brief Collects per-plugin messages and warnings from LOOT's evaluated
+   * metadata (masterlist/userlist notes, dirty plugin info, missing
+   * requirements and incompatibilities) for every currently managed plugin.
+   * \details Loads the master-, user- and prelude lists from the target
+   * directory (if present), then queries libloot's evaluated plugin metadata.
+   * Returns an empty vector and logs a warning if anything goes wrong, so
+   * callers never have to handle exceptions.
+   * \return One \ref PluginMessage per collected note, in plugin load order.
+   *
+   * UI hookup (documented follow-up, UI files are out of scope here):
+   *   The plugin view (PluginList / the plugins tab in MainWindow) should call
+   *   getPluginMessages() after a sort/refresh, group the results by
+   *   PluginMessage::plugin_name, and render a per-row icon/tooltip coloured by
+   *   PluginMessage::severity (say = info, warn = yellow, error = red), e.g. via
+   *   a new column delegate or a status icon next to each plugin name. Until
+   *   that lands, the same information is emitted through the log_ callback at
+   *   the end of sortModsByConflicts().
+   */
+  std::vector<PluginMessage> getPluginMessages() const;
+
+  // fork #212: LOOT-masterlist dirty/clean plugin tracking.
+  /*!
+   * \brief Per-plugin "dirty plugin" information as flagged by LOOT's
+   * masterlist/userlist (known ITM records, deleted references and deleted
+   * navmeshes that need cleaning).
+   */
+  struct PluginCleanInfo
+  {
+    /*! \brief File name of the plugin this info belongs to. */
+    std::string plugin;
+    /*! \brief True iff LOOT flags this plugin as dirty (has dirty info). */
+    bool is_dirty = false;
+    /*! \brief Number of Identical To Master records LOOT knows about. */
+    unsigned itm_count = 0;
+    /*! \brief Number of deleted references (UDR) LOOT knows about. */
+    unsigned deleted_reference_count = 0;
+    /*! \brief Number of deleted navmeshes LOOT knows about. */
+    unsigned deleted_navmesh_count = 0;
+    /*! \brief Name of the cleaning utility LOOT recommends, if any. */
+    std::string cleaning_utility;
+  };
+
+  /*!
+   * \brief Collects LOOT's masterlist/userlist dirty-plugin info for every
+   * currently managed plugin.
+   * \details Loads the master-, user- and prelude lists from the target
+   * directory (if present), then queries libloot's evaluated plugin metadata
+   * for its dirty info. Plugins without any dirty info are reported with
+   * is_dirty=false and zeroed counts. Returns an empty vector and logs a
+   * warning if anything goes wrong, so callers never have to handle exceptions.
+   * \return One \ref PluginCleanInfo per currently managed plugin, in load order.
+   */
+  std::vector<PluginCleanInfo> getPluginCleanInfo() const;
+
+  // fork #31: LOOT user-metadata (userlist.yaml) editing support.
+  /*!
+   * \brief Simple, UI friendly representation of a single plugin's user metadata
+   * as stored in userlist.yaml. Only the fields editable through Limo are modelled
+   * here; any other user metadata (messages, tags, dirty/clean info, ...) is left
+   * untouched by Limo and round-tripped through libloot when writing.
+   */
+  struct PluginUserMetadata
+  {
+    /*! \brief File name of the plugin this metadata belongs to. */
+    std::string plugin;
+    /*! \brief Group the plugin is assigned to, empty if no explicit group is set. */
+    std::string group;
+    /*! \brief File names of plugins this plugin must load after. */
+    std::vector<std::string> load_after;
+  };
+
+  /*!
+   * \brief Reads the currently loaded user metadata (from userlist.yaml) for every
+   * plugin managed by this deployer into a simple, editable representation.
+   * \return One \ref PluginUserMetadata entry per currently loaded plugin, in load order.
+   * Plugins without any user metadata are included with empty group/load_after fields so
+   * the editor can populate them.
+   */
+  std::vector<PluginUserMetadata> getPluginUserMetadata();
+  /*!
+   * \brief Writes the given per-plugin user metadata to userlist.yaml in the target
+   * directory.
+   * \details The existing userlist.yaml (if any) is loaded through libloot first, so that
+   * user metadata Limo does not model (messages, tags, dirty/clean info, locations,
+   * requirements, incompatibilities, general messages, known bash tags and group
+   * definitions) is preserved. For every plugin present in \p metadata, only its group
+   * and load-after files are overwritten; all other fields of that plugin's metadata are
+   * kept. Plugins not present in \p metadata are left as-is. The file is then re-serialised
+   * by libloot, so the result is always valid LOOT metadata.
+   * \param metadata The per-plugin user metadata to apply.
+   */
+  void writePluginUserMetadata(const std::vector<PluginUserMetadata>& metadata);
+
+  // fork #72: Archive Invalidation support (Bethesda games).
+  /*!
+   * \brief Enables or disables Archive Invalidation for the managed game.
+   *
+   * Archive Invalidation lets older Bethesda games (Oblivion, Fallout 3 and
+   * Fallout New Vegas) load loose mod files in preference to the assets packed
+   * into the vanilla BSA archives. This is implemented via the well established
+   * "INI method": the game's preferences INI is edited to set the relevant
+   * \c [Archive] keys.
+   *
+   * The preferences INI lives in the game's "My Games" directory inside the
+   * Proton/Wine prefix, which is the very same directory this deployer already
+   * reads/writes plugins.txt / Plugins.txt and loadorder.txt from (its
+   * \c dest_path_). The INI path is therefore derived from \c dest_path_:
+   *   - Oblivion (tes4):        Oblivion.ini
+   *   - Fallout 3 (fo3):        Fallout.ini  and  FalloutPrefs.ini
+   *   - Fallout New Vegas (fonv): Fallout.ini  and  FalloutPrefs.ini
+   *
+   * Keys written when \p enable is true:
+   *   - All applicable games: \c [Archive] bInvalidateOlderFiles=1
+   *   - Oblivion additionally: \c [Archive] bLoadFaceGenHeadEGTFiles=1
+   * When \p enable is false the same keys are set back to 0.
+   *
+   * The edit is idempotent: an existing \c [Archive] section and the keys
+   * within it are reused (their value is updated in place) rather than
+   * duplicated, and all other sections, keys, comments and blank lines are
+   * preserved. If the section or a key is missing it is created. If the INI
+   * file does not exist yet it is created containing only the \c [Archive]
+   * section.
+   *
+   * For game types to which Archive Invalidation does not apply (all games
+   * other than tes4/fo3/fonv) this is a no-op.
+   *
+   * \param enable If true: enable Archive Invalidation. If false: clear it.
+   */
+  void applyArchiveInvalidation(bool enable) const;
 
 protected:
   /*! \brief Name of the file containing plugin load order. */
@@ -149,6 +303,33 @@ protected:
     loot::GameType::fo3,
     loot::GameType::fonv,
     loot::GameType::tes4
+  };
+  /*!
+   * \brief Maps game types whose Plugins.txt must not contain base-game/DLC master plugins to the
+   * set of vanilla master plugin file names (lower case) the game manages itself.
+   *
+   * For Skyrim SE and Fallout 4 the game engine implicitly loads its own base-game and DLC masters
+   * regardless of what is written to Plugins.txt. Listing them there (or listing Creation Club
+   * plugins, which the game also manages) can cause load order problems, so they are excluded from
+   * the generated file. Only well known vanilla names are listed here so that user mods are never
+   * dropped. See https://github.com/limo-app/limo/issues/64.
+   */
+  static inline const std::map<loot::GameType, std::set<std::string>> IMPLICIT_BASE_PLUGINS = {
+    { loot::GameType::tes5se,
+      { "skyrim.esm",
+        "update.esm",
+        "dawnguard.esm",
+        "hearthfires.esm",
+        "dragonborn.esm" } },
+    { loot::GameType::fo4,
+      { "fallout4.esm",
+        "dlcrobot.esm",
+        "dlcworkshop01.esm",
+        "dlccoast.esm",
+        "dlcworkshop02.esm",
+        "dlcworkshop03.esm",
+        "dlcnukaworld.esm",
+        "dlcultrahighresolution.esm" } }
   };
 
   /*! \brief Name of the file containing plugin load order, as read by the target app. */
@@ -200,4 +381,25 @@ protected:
   void resetSettingsPrivate();
   /*! \brief Updates the loot plugin tags for every currently loaded plugin. */
   void updatePluginTagsPrivate();
+  /*!
+   * \brief Determines whether a plugin is managed implicitly by the game and must therefore be
+   * omitted from the generated Plugins.txt. This applies to base-game/DLC master plugins and
+   * Creation Club plugins for games which load these automatically (currently Skyrim SE and
+   * Fallout 4). Matching is case insensitive.
+   * \param plugin_name File name of the plugin to check.
+   * \return True iff the plugin should be excluded from the written Plugins.txt.
+   */
+  bool isImplicitlyManagedPlugin(const std::string& plugin_name) const;
+  /*!
+   * \brief Loads the master-, user- and prelude lists into the given database
+   * using the libloot API available in this tree.
+   * \param database The database to load the lists into.
+   * \param master_list_path Path to the masterlist.yaml, may be empty.
+   * \param user_list_path Path to the userlist.yaml, may be empty.
+   * \param prelude_path Path to the prelude.yaml, may be empty.
+   */
+  static void loadLists(loot::DatabaseInterface& database,
+                        const std::filesystem::path& master_list_path,
+                        const std::filesystem::path& user_list_path,
+                        const std::filesystem::path& prelude_path);
 };

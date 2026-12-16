@@ -25,6 +25,16 @@ public:
   inline static const std::string OPENMWARCHIVEDEPLOYER{ "OpenMW Archive Deployer" };
   /*! \brief Manages plugin files for Baldurs Gate 3. */
   inline static const std::string BG3DEPLOYER{ "Baldurs Gate 3 Deployer" };
+  /*! \brief Deploys mods into The Witcher 3's Mods directory with load-order folder prefixing. */
+  inline static const std::string WITCHER3DEPLOYER{ "Witcher 3 Deployer" };
+  /*! \brief Deploys Cyberpunk 2077 mods with .archive load-order filename prefixing. */
+  inline static const std::string CYBERPUNKDEPLOYER{ "Cyberpunk 2077 Deployer" };
+  /*!
+   * \brief Presents merged mod files via a fuse-overlayfs union mount so the game
+   * directory is never physically modified (limo fork #110 / limo-app/limo#158, #77).
+   * Linux-only; requires fuse-overlayfs.
+   */
+  inline static const std::string OVERLAYDEPLOYER{ "Overlay Deployer" };
   /*!
    * \brief Returns a vector of available deployer types.
    * \return The vector of deployer types.
@@ -32,11 +42,18 @@ public:
   /*! \brief Contains all available deployer types. */
   inline static const std::vector<std::string> DEPLOYER_TYPES{ CASEMATCHINGDEPLOYER,
                                                                SIMPLEDEPLOYER,
+#ifdef LIMO_WITH_LOOT
                                                                LOOTDEPLOYER,
+#endif
                                                                REVERSEDEPLOYER,
+#ifdef LIMO_WITH_LOOT
                                                                OPENMWPLUGINDEPLOYER,
                                                                OPENMWARCHIVEDEPLOYER,
-                                                               BG3DEPLOYER };
+#endif
+                                                               BG3DEPLOYER,
+                                                               WITCHER3DEPLOYER,
+                                                               CYBERPUNKDEPLOYER,
+                                                               OVERLAYDEPLOYER };
   /*! \brief Maps deployer types to a description of what they do. */
   inline static const std::map<std::string, std::string> DEPLOYER_DESCRIPTIONS{
     { SIMPLEDEPLOYER,
@@ -65,7 +82,20 @@ public:
     { BG3DEPLOYER,
       "Manages plugins contained in .pak files for Baldurs Gate 3. "
       "Source path should point to the Mods directory. "
-      "Target path should point to the directory containing modsettings.lsx." }
+      "Target path should point to the directory containing modsettings.lsx." },
+    { WITCHER3DEPLOYER,
+      "Deploys mods into The Witcher 3's Mods directory. Rewrites each mod's top-level mod* "
+      "folder name with a load-order index prefix so the game's alphabetical folder order "
+      "matches Limo's load order. Target path should point to the game's Mods directory." },
+    { CYBERPUNKDEPLOYER,
+      "Deploys Cyberpunk 2077 mods into the game's root directory. Prefixes each .archive file "
+      "under archive/pc/mod/ with a load-order index so the game's first-wins archive order "
+      "matches Limo's load order. Target path should point to the Cyberpunk 2077 root directory." },
+    { OVERLAYDEPLOYER,
+      "Presents merged mod files to the game via a fuse-overlayfs union mount so the game "
+      "directory is never physically modified on disk. Requires fuse-overlayfs (Linux only). "
+      "Source path should point to the mod staging directory; target path is the game directory "
+      "used as the mount point." }
   };
   /*! \brief Maps deployer types to a bool indicating
    *  if the type refers to an autonomous deployer. */
@@ -76,7 +106,10 @@ public:
                                                                         { REVERSEDEPLOYER, true },
                                                                         { OPENMWPLUGINDEPLOYER, true },
                                                                         { OPENMWARCHIVEDEPLOYER, true },
-                                                                        { BG3DEPLOYER, true } };
+                                                                        { BG3DEPLOYER, true },
+                                                                        { WITCHER3DEPLOYER, false },
+                                                                        { CYBERPUNKDEPLOYER, false },
+                                                                        { OVERLAYDEPLOYER, false } };
   /*!
    * \brief Constructs a unique pointer to a new deployer of given type.
    * \param type Deployer type to be constructed.

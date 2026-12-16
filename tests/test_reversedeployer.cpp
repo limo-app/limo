@@ -1,11 +1,11 @@
 #include "../src/core/deployer.h"
 #include "../src/core/reversedeployer.h"
 #include "../src/core/pathutils.h"
+#include "matcher.h"
 #include "test_utils.h"
 #include <catch2/catch_test_macros.hpp>
 #include <filesystem>
 #include <iostream>
-#include <set>
 #include <ranges>
 
 namespace sfs = std::filesystem;
@@ -95,7 +95,7 @@ TEST_CASE("Deployed files are ignored", "[revdepl]")
   depl.addProfile();
   depl.addMod(0);
   depl.deploy();
-  
+
   std::vector<std::string> managed_target;
   for(const auto& dir_entry : 
       sfs::recursive_directory_iterator(DATA_DIR / "target" / "revdepl" / "extra_files"))

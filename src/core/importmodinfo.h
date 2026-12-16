@@ -8,6 +8,8 @@
 #include <chrono>
 #include <filesystem>
 #include <string>
+#include <utility>
+#include <vector>
 
 
 /*!
@@ -38,9 +40,11 @@ struct ImportModInfo
   };
 
   /*! \brief Target ModdedApplication */
-  int app_id;
+  int app_id = -1;
   /*! \brief ActionType of action to be performed. */
-  ActionType action_type;
+  ActionType action_type = extract;
+  int retry_download_id = -1;
+  bool enabled = true;
   /*! \brief Path to the local file used for extraction or empty if type == download. */
   std::filesystem::path local_source;
   /*! \brief Type of remote this mod was retreived from. */
@@ -61,6 +65,16 @@ struct ImportModInfo
   std::string remote_file_version = "";
   /*! \brief URL used to download the mod. Note: This may only be valid for a limited time period. */
   std::string remote_download_url = "";
+  /*!
+   * \brief Optional User-Agent to send with the download request. Empty = default. Used by the
+   * paste-a-link importer (fork #233): ModHub's CDN rejects a non-browser User-Agent.
+   */
+  std::string download_user_agent = "";
+  /*!
+   * \brief Optional Referer to send with the download request. Empty = none. Used by the
+   * paste-a-link importer (fork #233) to satisfy ModHub's hotlink protection.
+   */
+  std::string download_referer = "";
   /*! \brief If !=-1: The mod should be added to this mods group after installation. */
   int target_group_id = -1;
   /*! \brief Id assigned to this mod by Limo. */
@@ -82,6 +96,11 @@ struct ImportModInfo
   int installer_flags = 0;
   /*! \brief If > 0: Remove path components with depth < root_level. */
   int root_level = 0;
+  /*!
+   * \brief fork #240: If non-empty, the installed (root-stripped) files are relocated under this
+   * archive-relative prefix (e.g. "content/cars"), re-rooting inconsistently-packed archives.
+   */
+  std::string install_prefix = "";
   /*! \brief Contains pairs of source and destination paths for installation files. */
   std::vector<std::pair<std::filesystem::path, std::filesystem::path>> files{};
   /*! \brief If true: The newly installed mod will replace the mod specified in group. */

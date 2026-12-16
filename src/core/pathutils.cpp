@@ -1,7 +1,17 @@
 #include "pathutils.h"
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <regex>
 #include <set>
+// For FICLONE reflink support (limo-app/limo#232)
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <linux/fs.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace sfs = std::filesystem;
 namespace pu = path_utils;
@@ -85,6 +95,8 @@ void moveFilesToDirectory(const sfs::path& source, const sfs::path& destination,
 
 std::string normalizePath(const std::string& path)
 {
+  // Only swaps separators; does not lexically normalize ('..', '.', duplicate separators are
+  // left as-is). This is not a security boundary, see the header documentation.
   return std::regex_replace(path, std::regex(R"(\\)"), "/");
 }
 
@@ -92,12 +104,8 @@ std::string getRelativePath(sfs::path target, sfs::path source)
 {
   if(source == target)
     return "";
-  std::string relative_path = target.string();
-  const std::string source_string = source.string();
-  const bool ends_with_separator =
-    source_string.ends_with(sfs::path::preferred_separator) || source_string.ends_with('/');
-  relative_path.erase(0, source_string.size() + (ends_with_separator ? 0 : 1));
-  return relative_path;
+  const auto relative = target.lexically_relative(source);
+  return relative == "." ? "" : relative.string();
 }
 
 bool directoryIsEmpty(const sfs::path& directory, std::vector<std::string> ignored_files)
@@ -204,6 +212,130 @@ void copyOrMoveFiles(const sfs::path& source, const sfs::path& destination, bool
 
 bool exists(const std::filesystem::path& path)
 {
-  return sfs::status(path).type() != sfs::file_type::not_found;
+  return sfs::exists(sfs::symlink_status(path));
+}
+
+sfs::path createTemporaryDirectory(const sfs::path& parent)
+{
+  std::string pattern = (parent / ".limo-XXXXXX").string();
+  if(!::mkdtemp(pattern.data()))
+    throw sfs::filesystem_error("Could not create temporary directory", parent,
+                                std::error_code(errno, std::generic_category()));
+  return pattern;
+}
+
+TemporaryDirectory::TemporaryDirectory(const sfs::path& parent) :
+  path(createTemporaryDirectory(parent))
+{}
+
+TemporaryDirectory::~TemporaryDirectory()
+{
+  std::error_code error;
+  if(cleanup_)
+    sfs::remove_all(path, error);
+}
+
+void TemporaryDirectory::retain()
+{
+  cleanup_ = false;
+}
+
+void exchangePaths(const sfs::path& first, const sfs::path& second)
+{
+  if(::renameat2(AT_FDCWD, first.c_str(), AT_FDCWD, second.c_str(), RENAME_EXCHANGE) == 0)
+    return;
+  const auto error = std::error_code(errno, std::generic_category());
+  if(error != std::errc::invalid_argument && error != std::errc::function_not_supported &&
+     error != std::errc::operation_not_supported)
+    throw sfs::filesystem_error("Could not exchange paths", first, second, error);
+
+  TemporaryDirectory pending(first.parent_path());
+  const auto held = pending.path / "original";
+  sfs::rename(first, held);
+  bool second_moved = false;
+  try
+  {
+    sfs::rename(second, first);
+    second_moved = true;
+    sfs::rename(held, second);
+  }
+  catch(...)
+  {
+    try
+    {
+      if(second_moved)
+        sfs::rename(first, second);
+      sfs::rename(held, first);
+    }
+    catch(...)
+    {
+      pending.retain();
+      throw std::runtime_error("Could not restore exchanged paths. Recovery data is at " +
+                               pending.path.string());
+    }
+    throw;
+  }
+}
+
+void reflinkOrCopyFile(const sfs::path& source, const sfs::path& dest)
+{
+  const int src_fd = ::open(source.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+  if(src_fd < 0)
+    throw sfs::filesystem_error("Could not open copy source", source,
+                                std::error_code(errno, std::generic_category()));
+  struct stat status{};
+  if(::fstat(src_fd, &status) != 0 || !S_ISREG(status.st_mode))
+  {
+    ::close(src_fd);
+    throw sfs::filesystem_error("Copy source is not a regular file", source,
+                                std::make_error_code(std::errc::invalid_argument));
+  }
+  const int dst_fd = ::open(dest.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+  if(dst_fd < 0)
+  {
+    const auto error = std::error_code(errno, std::generic_category());
+    ::close(src_fd);
+    throw sfs::filesystem_error("Could not create copy destination", dest, error);
+  }
+  const int cloned = ::ioctl(dst_fd, FICLONE, src_fd);
+  const int clone_error = errno;
+  const int mode_result = cloned == 0 ? ::fchmod(dst_fd, status.st_mode & 0777) : 0;
+  const int mode_error = errno;
+  ::close(src_fd);
+  ::close(dst_fd);
+  if(cloned == 0 && mode_result == 0)
+    return;
+  sfs::remove(dest);
+  if(mode_result != 0 ||
+     (clone_error != EOPNOTSUPP && clone_error != ENOTTY && clone_error != EXDEV &&
+      clone_error != EINVAL && clone_error != ENOSYS))
+    throw sfs::filesystem_error("Could not clone file", source, dest,
+                                std::error_code(mode_result != 0 ? mode_error : clone_error,
+                                                std::generic_category()));
+  sfs::copy_file(source, dest);
+}
+
+void reflinkOrCopy(const sfs::path& source, const sfs::path& dest)
+{
+  // Recursively copy source to dest, using reflinks for regular files where supported
+  // (limo-app/limo#232). Symlinks are reproduced as symlinks; directories are created
+  // normally. Falls back to a standard copy on non-CoW filesystems.
+  if(sfs::is_symlink(source))
+  {
+    sfs::copy_symlink(source, dest);
+    return;
+  }
+  if(sfs::is_directory(source))
+  {
+    if(!sfs::create_directory(dest))
+      throw sfs::filesystem_error("Copy destination already exists", dest,
+                                  std::make_error_code(std::errc::file_exists));
+    for(const auto& entry : sfs::directory_iterator(source))
+      reflinkOrCopy(entry.path(), dest / entry.path().filename());
+    sfs::permissions(dest, sfs::status(source).permissions());
+    return;
+  }
+  // Regular file: attempt reflink, fall back to copy.
+  reflinkOrCopyFile(source, dest);
 }
 }

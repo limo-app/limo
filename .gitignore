@@ -73,6 +73,7 @@ Thumbs.db
 
 # Builds
 build
+build*/
 tests/build
 CMakeLists.txt.user
 
@@ -96,3 +97,11 @@ local_scripts
 
 # Nix
 result
+repro-captures/
+build-repro/
+build-fix/
+build-clean/
+build-qt6/
+
+# Generated at configure time into the build tree (fork audit F088)
+src/core/consts.h

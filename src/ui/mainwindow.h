@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <QSet> // fork #236
 #include "addappdialog.h"
 #include "addbackupdialog.h"
 #include "addbackuptargetdialog.h"
@@ -17,8 +18,15 @@
 #include "applicationmanager.h"
 #include "backuplistmodel.h"
 #include "backupnamedelegate.h"
+#include "conflictdetaildialog.h"
+// fork #8: persistent download queue panel
+#include "downloadswidget.h"
+#include "collectiondialog.h" // fork #1/#2
 #include "conflictsmodel.h"
+#include "core/deployer.h" // fork feature #49: Deployer::DeploymentPlan
 #include "core/importmodinfo.h"
+#include "managegroupsdialog.h"
+#include "managemodrulesdialog.h"
 #include "deployerlistmodel.h"
 #include "deployerlistproxymodel.h"
 #include "editmodsourcesdialog.h"
@@ -26,17 +34,35 @@
 #include "modlistmodel.h"
 #include "modlistproxymodel.h"
 #include "modnamedelegate.h"
+#include "nexusbrowserdialog.h" // feature #33: in-app NexusMods browsing/search
 #include "nexusmoddialog.h"
 #include "overwritebackupdialog.h"
+#include "repositoriesdialog.h" // fork #114
+#include "modpacksdialog.h" // fork #232
+#include "fsservermodsdialog.h" // fork #241
+#include "savemanagerwidget.h" // fork #24
 #include "settingsdialog.h"
 #include "tablecelldelegate.h"
 #include "ui/changelogdialog.h"
+#include "ui/modconfigeditordialog.h" // fork #200
+#include "ui/instancedashboarddialog.h" // fork #203
+#include "ui/pruneversionsdialog.h" // fork #145
+#include "ui/bsabrowserdialog.h" // fork #201
+#include "ui/assetpreviewdialog.h" // fork #209
+#include "ui/nexusnewsdialog.h" // fork #211
+#include "ui/wabbajackimportdialog.h" // fork #197
+#include "ui/restorepointsdialog.h" // fork #54
+#include "ui/pluginflagsdialog.h" // fork #202
+#include "core/plugindeployer.h" // fork #202
 #include "ui/editautotagsdialog.h"
 #include "ui/editmanualtagsdialog.h"
 #include "ui/exportappconfigdialog.h"
 #include "ui/externalchangesdialog.h"
+#include "core/importers/mo2importer.h"
+#include "ui/importmo2dialog.h"
 #include "ui/ipcserver.h"
 #include "ui/listaction.h"
+#include "ui/loadorderbisectdialog.h"
 #include "ui/rootlevelcondition.h"
 #include "ui/tagcheckbox.h"
 #include "versionboxdelegate.h"
@@ -47,7 +73,10 @@
 #include <QMainWindow>
 #include <QMessageBox>
 #include <QPlainTextEdit>
+#include <QFrame> // fork #25
 #include <QProgressBar>
+#include <QPushButton> // fork #25
+#include <QResizeEvent> // fork #25
 #include <QTableWidget>
 #include <QThread>
 #include <QtCore>
@@ -94,6 +123,12 @@ public:
    * \param event The close event sent upon closing the application.
    */
   void closeEvent(QCloseEvent* event) override;
+  // fork #25: keep the empty-state overlay centered/sized over the central area.
+  void resizeEvent(QResizeEvent* event) override;
+  /*! \brief fork #16: accept dragged archive files from the file manager. */
+  void dragEnterEvent(QDragEnterEvent* event) override;
+  /*! \brief fork #16: install archive files dropped onto the window. */
+  void dropEvent(QDropEvent* event) override;
   /*!
    * \brief Checks if the given argument is a NexusMods download link. If True: Downloads the mod.
    * \param argument Potential download link.
@@ -129,6 +164,8 @@ private:
   static inline const QString deploy_mode_copy = "Copy";
   /*! \brief JSON key for the root level conditions in the per steam app config file. */
   static inline constexpr char JSON_ROOT_LEVEL_KEY[] = "root_level_conditions";
+  /*! \brief fork #240: JSON key for archive root anchors in the per steam app config file. */
+  static inline constexpr char JSON_ARCHIVE_ANCHORS_KEY[] = "archive_root_anchors";
   /*! \brief True if the button used to reorder load orders is being pressed. */
   bool move_button_pressed_ = false;
   /*! \brief Stores the row containing the currently held down move button for load orders. */
@@ -137,6 +174,12 @@ private:
   ApplicationManager* app_manager_;
   /*! \brief Thread containing the ApplicationManager. */
   QThread* worker_thread_;
+  /*! \brief fork #24: Save-game manager tab widget. */
+  SaveManagerWidget* save_manager_widget_ = nullptr;
+  /*! \brief fork #25: Empty-state overlay shown over the central area when no app exists. */
+  QFrame* empty_state_overlay_ = nullptr;
+  /*! \brief fork #25: Prominent call-to-action button on the empty-state overlay. */
+  QPushButton* empty_state_button_ = nullptr;
   /*! \brief If true: changes to ui->mod_list will not trigger table updates. */
   bool ignore_table_changes_ = false;
   /*! \brief Indicates whether ui->deployer_list has been initialized. */
@@ -145,6 +188,14 @@ private:
   QString search_term_ = "";
   /*! \brief Context menu for ui->mod_list. */
   QMenu* mod_list_menu_;
+  /*! \brief Bulk action: enables all selected mods in every deployer they belong to. */
+  QAction* bulk_enable_action_ = nullptr;
+  /*! \brief Bulk action: disables all selected mods in every deployer they belong to. */
+  QAction* bulk_disable_action_ = nullptr;
+  /*! \brief Bulk action: adds a manual tag to all selected mods. */
+  QAction* bulk_add_tag_action_ = nullptr;
+  /*! \brief Bulk action: removes a manual tag from all selected mods. */
+  QAction* bulk_remove_tag_action_ = nullptr;
   /*! \brief Context menu for ui->deployer_list. */
   QMenu* deployer_list_menu_;
   /*! \brief Context menu for ui->backup_list. */
@@ -163,12 +214,69 @@ private:
   QAction* remove_deployer_action_;
   /*! \brief Action used to edit the current \ref Deployer "deployer". */
   QAction* edit_deployer_action_;
+  // fork #53: action used to verify deployment integrity for the current deployer.
+  QAction* verify_deployer_action_;
+  // fork #11: action showing the deployed file tree with per-file mod origin.
+  QAction* deployed_files_tree_action_;
+  // fork #50: action used to run a health check for the current deployer.
+  QAction* health_check_deployer_action_;
+  // fork #149: action opening the load-order bisect tool for the current deployer.
+  QAction* bisect_deployer_action_;
+#ifdef LIMO_WITH_LOOT
+  // fork #31: action opening the LOOT user-metadata (userlist.yaml) editor.
+  /*! \brief Action used to edit LOOT user metadata for the current LOOT deployer. */
+  QAction* edit_loot_userlist_action_;
+#endif
   /*! \brief Action used to add a new profile. */
   QAction* add_profile_action_;
   /*! \brief Action used to remove a profile. */
   QAction* remove_profile_action_;
   /*! \brief Action used to edit the current profile. */
   QAction* edit_profile_action_;
+  /*! \brief Mod context action: edit the note attached to the selected mod. */
+  QAction* edit_note_action_;
+  /*! \brief Mod context action: pin the selected mod to its current version. */
+  QAction* pin_version_action_;
+  /*! \brief Mod context action: remove the version pin from the selected mod. */
+  QAction* unpin_version_action_;
+  /*! \brief Mod context action: edit the dependency/conflict rules of the selected mod. */
+  QAction* mod_rules_action_;
+  /*! \brief Mod context action: open the manage-groups dialog. */
+  QAction* manage_groups_action_;
+  /*! \brief fork #199: Mod context action: assign a highlight colour to the selected mod(s). */
+  QAction* set_color_action_;
+  /*! \brief fork #199: Mod context action: clear the highlight colour of the selected mod(s). */
+  QAction* clear_color_action_;
+  /*! \brief fork #200: Mod context action: open the per-mod config-file editor. */
+  QAction* edit_config_action_;
+  /*! \brief fork #78: checkable View action toggling the Tools pane visibility. */
+  QAction* show_tools_pane_action_ = nullptr;
+  /*! \brief fork #198: Mod context action: set the category of the selected mod(s). */
+  QAction* set_category_action_ = nullptr;
+  /*! \brief fork #148: Mod context action: merge the selected mods into one entry. */
+  QAction* merge_mods_action_ = nullptr;
+  /*! \brief Mod context action: toggle ignoring update notifications for the selected mod(s). */
+  QAction* ignore_updates_action_ = nullptr;
+  /*! \brief Mod context action: export the selected mod's staged files to a zip archive. */
+  QAction* export_archive_action_ = nullptr;
+  /*! \brief fork #209: Mod context action: preview a mod's asset files. */
+  QAction* preview_files_action_ = nullptr;
+  /*! \brief fork #66: Mod context action: update a mod's files from a local archive. */
+  QAction* update_from_local_action_ = nullptr;
+  /*! \brief Deployer context action: show per-file win/loss conflict detail for the selected mod. */
+  QAction* conflict_detail_action_;
+  /*! \brief fork #10: Deployer context action: rename the selected separator. */
+  QAction* rename_separator_action_ = nullptr;
+  /*! \brief fork #10: Deployer context action: delete the selected separator (promoting children). */
+  QAction* delete_separator_action_ = nullptr;
+  /*! \brief Deployer context action (Witcher 3): merge conflicting WitcherScript files. */
+  QAction* merge_tw3_scripts_action_;
+  /*! \brief Deployer context action (Witcher 3): merge input.xml config fragments. */
+  QAction* merge_tw3_config_action_;
+  /*! \brief Deployer context action (Cyberpunk 2077): show the Proton setup report. */
+  QAction* cyberpunk_setup_action_;
+  /*! \brief Deployer context action (Cyberpunk 2077): lay out and deploy REDmods. */
+  QAction* deploy_redmods_action_;
   /*! \brief If true: changes to ui->info_tool_list will not trigger table updates. */
   bool ignore_tool_changes_ = false;
   /*! \brief If true: Show confirmation box before removing a Deployer. */
@@ -207,26 +315,59 @@ private:
   std::unique_ptr<AddBackupDialog> add_backup_dialog_;
   /*! \brief Reusable dialog for overwriting backups. */
   std::unique_ptr<OverwriteBackupDialog> overwrite_backup_dialog_;
+  /*! \brief fork #114: Reusable dialog for managing OMM network mod repositories. */
+  std::unique_ptr<RepositoriesDialog> repositories_dialog_;
+  /*! \brief fork #232: Reusable dialog for toggling modpacks. */
+  std::unique_ptr<ModpacksDialog> modpacks_dialog_;
+  /*! \brief fork #241: Reusable dialog for syncing mods from a FS dedicated server. */
+  std::unique_ptr<FsServerModsDialog> fs_server_mods_dialog_;
   /*! \brief Reusable dialog for editing manual tags. */
   std::unique_ptr<EditManualTagsDialog> edit_manual_tags_dialog_;
   /*! \brief Reusable dialog for managing the manual tags assigned to a set of mods. */
   std::unique_ptr<ManageModTagsDialog> manage_mod_tags_dialog_;
+  /*! \brief Reusable dialog for editing the dependency/conflict rules of a mod. */
+  std::unique_ptr<ManageModRulesDialog> manage_mod_rules_dialog_;
+  /*! \brief Reusable dialog for viewing and editing all version groups. */
+  std::unique_ptr<ManageGroupsDialog> manage_groups_dialog_;
   /*! \brief Reusable dialog for editing auto tags. */
   std::unique_ptr<EditAutoTagsDialog> edit_auto_tags_dialog_;
   /*! \brief Reusable dialog for editing local and remote mod source paths. */
   std::unique_ptr<EditModSourcesDialog> edit_mod_sources_dialog_;
   /*! \brief Reusable dialog for displaying NexusMods data for a mod. */
   std::unique_ptr<NexusModDialog> nexus_mod_dialog_;
+  // BEGIN feature #33: in-app NexusMods browsing/search.
+  /*! \brief Reusable dialog for searching/browsing mods on NexusMods. */
+  std::unique_ptr<NexusBrowserDialog> nexus_browser_dialog_;
+  /*! \brief Toolbar action opening the NexusMods browser for the current app. */
+  QAction* browse_nexus_action_ = nullptr;
+  // END feature #33.
   /*! \brief Reusable dialog for displaying external changes to files. */
   std::unique_ptr<ExternalChangesDialog> external_changes_dialog_;
   /*! \brief Reusable dialog for exporting the configuration of the current app. */
   std::unique_ptr<ExportAppConfigDialog> export_app_config_dialog_;
   /*! \brief Reusable dialog for showing changelogs. */
   std::unique_ptr<ChangelogDialog> changelog_dialog_;
+  /*! \brief Reusable dialog for importing a Mod Organizer 2 setup (fork #45). */
+  std::unique_ptr<ImportMo2Dialog> import_mo2_dialog_;
+  /*! \brief Menu action that opens import_mo2_dialog_. */
+  QAction* import_mo2_action_;
+  /*! \brief fork #8: Panel showing the persistent download queue (hosted in a dock). */
+  DownloadsWidget* downloads_widget_ = nullptr;
+  /*! \brief fork #1/#2: Reusable dialog for importing/exporting Nexus Collections. */
+  std::unique_ptr<CollectionDialog> collection_dialog_;
   /*! \brief Stores the index in ui->mod_list of a mod before being added to a group. */
   int last_mod_list_index_ = -1;
+  /*!
+   *  \brief When >= 0: the next received file-conflict result should be shown in a
+   *  ConflictDetailDialog for this mod id rather than in the conflicts window.
+   */
+  int conflict_detail_mod_id_ = -1;
+  /*! \brief Display name of the mod for the pending ConflictDetailDialog. */
+  QString conflict_detail_mod_name_;
   /*! \brief Contains all queued mods to be downloaded or extracted. */
   std::priority_queue<ImportModInfo> mod_import_queue_;
+  bool import_active_ = false;
+  bool operations_busy_ = false;
   /*! \brief Last position of the scroll bar for ui->deployer_list */
   int deployer_list_slider_pos_ = 0;
   /*! \brief Last position of the scroll bar for ui->mod_list */
@@ -237,6 +378,9 @@ private:
   DeployerListModel* deployer_model_;
   /*! \brief Model used by the mod list. */
   ModListModel* mod_list_model_;
+  /*! \brief Maps a mod id to the set of mod ids it conflicts with, for selection highlighting
+   *  (limo-app/limo#143). Rebuilt from DeployerInfo::conflict_groups on each deployer refresh. */
+  std::map<int, std::set<int>> mod_conflict_groups_;
   /*! \brief Used to edit mod versions in the mod list. */
   VersionBoxDelegate* version_deledate_;
   /*! \brief Used to edit mod names in the mod list. */
@@ -291,12 +435,33 @@ private:
    *  else: Only for the currently active one.
    */
   bool deploy_for_all_ = true;
+  /*!
+   * \brief fork feature #49: deploy dry-run / preview.
+   * If true: Show the DeployPreviewDialog confirm step before deployment when plans are
+   * available. Defaults to false until the ApplicationManager exposes the computed plans.
+   */
+  bool show_deploy_preview_ = false;
+  /*!
+   * \brief fork feature #49: deploy dry-run / preview.
+   * Per-deployer deployment plans to preview, populated immediately before a deploy is
+   * dispatched (intended to be filled from an ApplicationManager signal). Cleared after use.
+   */
+  std::vector<Deployer::DeploymentPlan> deploy_preview_plans_;
   /*! \brief If true: Show the log window when an error is logged. */
   bool show_log_on_error_ = false;
   /*! \brief If true: Show the log window when a warning is logged. */
   bool show_log_on_warning_ = false;
   /*! \brief QLocalServer wrapper used for communication with other instances of Limo. */
   std::unique_ptr<IpcServer> ipc_server_;
+  /*!
+   * \brief Mods waiting to be registered after an MO2 import (fork #45).
+   * Each entry is one mod parsed from modlist.txt; entries are consumed front-to-back
+   * after the new Limo application has been created by addApplication.
+   */
+  std::vector<Mo2ModEntry> mo2_pending_mods_;
+  /*! \brief App id assigned to the newly created Limo application during MO2 import. */
+  int mo2_pending_app_id_ = -1;
+
   /*! \brief Timestamp representing the last time the progress bar has been updated. */
   std::chrono::time_point<std::chrono::high_resolution_clock> last_progress_update_time_;
   /*! \brief The last progress state. */
@@ -324,6 +489,26 @@ private:
   AppInfo app_info_;
   /*! \brief Used to detect root levels during mod installation for the current app. */
   std::vector<RootLevelCondition> root_level_conditions_;
+  /*! \brief fork #240: archive root anchors (marker→prefix) for the current app, used to
+   *  re-root inconsistently-packed archives at install. */
+  std::vector<archive_normalizer::Anchor> archive_root_anchors_;
+  /*!
+   * \brief If true: display the application list sorted alphabetically by name.
+   * The underlying app IDs are unaffected; app_combo_id_map_ translates display
+   * index -> real app ID. See limo-app/limo#226.
+   */
+  bool sort_apps_alphabetically_ = false;
+  /*!
+   * \brief Maps each combo-box display index to the real application ID used by
+   * ApplicationManager.  When sort_apps_alphabetically_ is false this is the
+   * identity mapping (index == id). Rebuilt every time the combo is populated.
+   */
+  std::vector<int> app_combo_id_map_;
+  /*! \brief fork #236: Steam app ids of every existing application, to skip already-added games
+   *  in the "Add all supported" batch import. Refreshed via getSteamAppIds/onGetSteamAppIds. */
+  QSet<int> existing_steam_app_ids_;
+  /*! \brief Menu action that toggles alphabetical sorting of the app list. */
+  QAction* sort_apps_alpha_action_;
 
   /*! \brief Creates signal/ slot connections between this and the ApplicationManager. */
   void setupConnections();
@@ -402,10 +587,9 @@ private:
   /*!
    * \brief Runs the given command and returns its output and return code.
    * \param command Command to be run.
-   * \param ignore_flatpak If true: Do not modify the command for use inside of a flatpak sandbox.
    * \return Output, return code
    */
-  QPair<QString, int> runCommand(QString command, bool ignore_flatpak = false);
+  static QPair<QString, int> runCommand(QString command);
   /*!
    * \brief Runs the given command in a separate thread and prints its output to the log.
    * \param command Command to be run.
@@ -463,6 +647,15 @@ private:
    * elements.
    */
   void initUiWithoutApps(bool has_apps);
+  /*!
+   * \brief fork #25: Builds the empty-state overlay (placeholder text + call-to-action button)
+   * that is shown over the central area when no application is configured.
+   */
+  void setupEmptyStateOverlay();
+  /*!
+   * \brief fork #25: Repositions the empty-state overlay so it covers the central area.
+   */
+  void updateEmptyStateOverlayGeometry();
   /*! \brief Checks the environmet for signs that Limo is running in a container, like flatpak. */
   void checkForContainers();
   /*! \brief Checks the current settings for outdated entries and adepts those as needed. */
@@ -528,6 +721,9 @@ public slots:
    * \param is_new Indicates if this was called after adding a new application.
    */
   void onGetApplicationNames(QStringList names, QStringList icon_paths, bool is_new);
+  /*! \brief fork #236: Caches existing apps' Steam ids and forwards them to the Add-App dialog
+   *  so "Add all supported" can skip games that already have an application. */
+  void onGetSteamAppIds(QList<int> ids);
   /*!
    * \brief Updates the Deployer combo box with new deployer names.
    * \param names The new names.
@@ -593,7 +789,7 @@ public slots:
    * \param from Original mod position.
    * \param to New mod position.
    */
-  void onModMoved(int from, int to);
+  void onModMoved();
   /*!
    * \brief Updates the profile combo box with new profile names.
    * \param names The new names.
@@ -690,10 +886,59 @@ public slots:
   void setupIcons();
 
 private slots:
+  /*! \brief fork #114: Opens the OMM network mod repositories dialog. */
+  void onOpenRepositoriesDialog();
+  /*!
+   * \brief fork #114: Routes an OMM repository install request through the
+   * existing download/import flow.
+   * \param info Resolved download information emitted by RepositoriesDialog.
+   */
+  void onRepositoryInstallRequested(remote::RemoteDownloadInfo info);
   /*! \brief Deploys all mods for the currently active ModdedApplication. */
   void on_deploy_button_clicked();
+  /*! \brief Adds a separator to the deployer for the currently active ModdedApplication. */
+  void on_deployer_add_separator_button_clicked();
+  /*! \brief Toggles alphabetical sorting of the application list (limo-app/limo#226). */
+  void onSortAppsAlphaToggled(bool checked);
   /*! \brief Shows a dialog to add a new ModdedApplication. */
   void onAddAppButtonClicked();
+  /*! \brief Opens the Add-App dialog directly into the Steam "scan for games" import flow. */
+  void onScanForGamesClicked();
+  /*!
+   * \brief Opens the Add-App dialog in add mode with the given preset pre-selected, used by
+   * the empty-state showcase tiles. (issue #234)
+   * \param app_id Steam app id (preset file stem) to pre-select.
+   */
+  void onShowcasePresetClicked(const QString& app_id);
+  /*!
+   * \brief Prompts for a mod-page URL (GitHub release/repo, or — when the experimental
+   * setting is on — a Farming Simulator ModHub link), resolves it to a direct download and
+   * queues it through the normal import flow. (issue #233)
+   */
+  void onImportModFromUrl();
+  /*! \brief fork #232: Opens the Modpacks dialog and requests its current pack state. */
+  void onShowModpacks();
+  /*! \brief fork #241: Opens the Farming Simulator dedicated-server mod sync dialog. */
+  void onShowFsServerMods();
+  /*! \brief fork #241: Queues the selected FS server mods for download.
+   *  \param mods One [file_name, download_url] entry per mod. */
+  void onFsServerDownloadRequested(QList<QStringList> mods);
+  /*! \brief fork #232/#242: Populates the open Modpacks dialog from a pack-info JSON payload. */
+  void onGetPackInfo(QString json);
+  /*! \brief fork #232: Activates/deactivates a pack and refreshes the mod views. */
+  void onPackToggled(QString pack_name, bool active);
+  /*! \brief fork #242: Creates a new (empty) pack, then refreshes the Modpacks dialog. */
+  void onNewPackRequested(QString pack_name);
+  /*! \brief fork #242: Renames a pack, then refreshes the Modpacks dialog. */
+  void onRenamePackRequested(QString old_name, QString new_name);
+  /*! \brief fork #242: Removes a pack, then refreshes the Modpacks dialog + mod views. */
+  void onRemovePackRequested(QString pack_name);
+  /*! \brief fork #242: Sets a pack's notes, then refreshes the Modpacks dialog. */
+  void onSetPackNotesRequested(QString pack_name, QString notes);
+  /*! \brief fork #242: Sets a pack's ordered mods, then refreshes the Modpacks dialog + views. */
+  void onSetPackModsRequested(QString pack_name, QList<int> mod_ids);
+  /*! \brief fork #232: Duplicates the current profile (inheriting its load order + packs). */
+  void onDuplicateProfileButtonClicked();
   /*! \brief Updates the currently active ModdedApplication. */
   void on_app_selection_box_currentIndexChanged(int index);
   /*! \brief Shows a dialog to add a new Deployer. */
@@ -704,6 +949,10 @@ private slots:
   void onRemoveDeployerButtonClicked();
   /*! \brief Deletes the currently active ModdedApplication. */
   void onRemoveAppButtonClicked();
+  /*! \brief fork #1: Opens the dialog to import a Nexus Collection. */
+  void onImportCollection();
+  /*! \brief fork #2: Opens the dialog to export a Nexus Collection. */
+  void onExportCollection();
   /*! \brief Shows a dialog to add the currently selected mod to a Deployer. */
   void on_actionadd_to_deployer_triggered();
   /*! \brief Removes the currently selected mod from the current Deployer. */
@@ -734,6 +983,19 @@ private slots:
   void on_actionmove_mod_triggered();
   /*! \brief Shows a dialog to edit the currently active Deployer. */
   void onEditDeployerMenuClicked();
+  // fork #53: runs deployment integrity verification for the current deployer and shows the result.
+  void onVerifyDeployerMenuClicked();
+  // fork #11: shows the deployed file tree with per-file mod origin for the current deployer.
+  void onDeployedFilesTreeMenuClicked();
+  // fork #50: runs a health check for the current deployer and shows the aggregated problems.
+  void onHealthCheckDeployerMenuClicked();
+  // fork #149: opens the load-order bisect tool for the current deployer.
+  void onBisectDeployerMenuClicked();
+#ifdef LIMO_WITH_LOOT
+  // fork #31: opens the LOOT user-metadata editor for the current LOOT deployer.
+  /*! \brief Shows a dialog to edit LOOT user metadata (userlist.yaml). */
+  void onEditLootUserlistMenuClicked();
+#endif
   /*! \brief Updates the currently active profile. */
   void on_profile_selection_box_currentIndexChanged(int index);
   /*! \brief Shows a dialog to add a new profile. */
@@ -992,6 +1254,10 @@ private slots:
                               int file_id,
                               QString mod_url,
                               QString version);
+  // BEGIN feature #33: open the NexusMods browser for the current app.
+  /*! \brief Opens the NexusMods browser dialog for the current application. */
+  void onBrowseNexusTriggered();
+  // END feature #33.
   /*! \brief Cancels installation of the pending mod. */
   void onDownloadFailed();
   /*! \brief Reinstalls the currently selected mod from the local source. */
@@ -1111,6 +1377,172 @@ private slots:
    * \param action Action to be applied to the current mod.
    */
   void onModActionTriggered(int action);
+  /*! \brief Edits the note attached to the currently selected mod. */
+  void onEditModNote();
+  /*! \brief Pins the currently selected mod to its current version. */
+  void onPinModVersion();
+  /*! \brief Removes the version pin from the currently selected mod. */
+  void onUnpinModVersion();
+  /*! \brief fork #199: Assigns a highlight colour (via a colour picker) to the selected mod(s). */
+  void onSetModColor();
+  /*! \brief fork #199: Clears the highlight colour of the selected mod(s). */
+  void onClearModColor();
+  /*! \brief fork #200: Opens the per-mod config-file editor for the selected mod. */
+  void onEditModConfig();
+  /*! \brief fork #203: Builds an instance summary and shows the dashboard dialog. */
+  void onShowInstanceDashboard();
+  /*! \brief fork #78: Shows or hides the Tools pane and persists the choice. */
+  void onToggleToolsPane(bool visible);
+  /*! \brief fork #198: Prompts for and assigns a category to the selected mod(s). */
+  void onSetModCategory();
+  /*! \brief fork #201: Opens the BSA/BA2 archive browser dialog. */
+  void onOpenBsaBrowser();
+  /*! \brief fork #148: Merges the selected mods into a chosen target mod. */
+  void onMergeMods();
+  /*! \brief Toggles ignoring update notifications for the selected mod(s). */
+  void onIgnoreUpdates();
+  /*! \brief Exports the selected mod's staged files to a zip archive. */
+  void onExportModArchive();
+  /*! \brief fork #209: Opens the asset preview dialog for the selected mod. */
+  void onPreviewModFiles();
+  /*! \brief fork #66: Picks an archive and replaces the selected mod's files from it. */
+  void onUpdateModFromLocal();
+  /*! \brief fork #54: Requests and then shows the restore-points dialog. */
+  void onShowRestorePoints();
+  /*! \brief fork #54: Receives restore points and opens the dialog. */
+  void onRestorePoints(std::vector<RestorePoint> restore_points, int app_id);
+  /*! \brief fork #211: Opens the Nexus news/announcements dialog. */
+  void onShowNexusNews();
+  /*! \brief fork #197: Opens the Wabbajack modlist importer and queues its Nexus downloads. */
+  void onImportWabbajack();
+  /*! \brief fork #212: Requests LOOT dirty/clean plugin info. */
+  void onShowPluginCleanInfo();
+  /*! \brief fork #59: Picks the Witcher 3 vanilla scripts folder for 3-way merges. */
+  void onSetTw3VanillaScriptsRoot();
+  /*! \brief fork #212: Receives LOOT dirty/clean info and shows it in a table dialog. */
+  void onPluginCleanInfo(std::vector<PluginCleanInfoView> plugins, int app_id);
+  /*! \brief fork #49: Requests a dry-run deployment preview. */
+  void onShowDeploymentPreview();
+  /*! \brief fork #49: Receives deployment plans and opens the preview dialog. */
+  void onDeploymentPlans(std::vector<Deployer::DeploymentPlan> plans, int app_id);
+  /*! \brief fork #202: Requests and then shows the plugin ESM/ESL flags dialog. */
+  void onShowPluginFlags();
+  /*! \brief fork #202: Receives plugin flag info and opens the dialog. */
+  void onPluginFlags(std::vector<PluginDeployer::PluginFlagInfo> plugins, int app_id);
+  /*! \brief fork #81: Re-scans reverse deployers and refreshes the view. */
+  void on_refresh_button_clicked();
+  /*! \brief fork #208: Confirms then purges and redeploys all deployers from scratch. */
+  void onForceRedeploy();
+  /*! \brief fork #145: Requests the prunable outdated archive list for the current app. */
+  void onPruneArchives();
+  /*!
+   * \brief fork #145: Receives prunable archives, shows the confirm dialog and, if accepted,
+   * deletes them.
+   */
+  void onPrunableArchives(std::vector<PrunableArchive> archives,
+                          unsigned long total_size,
+                          int app_id);
+  /*! \brief Opens the ManageModRulesDialog for the currently selected mod. */
+  void onEditModRules();
+  /*!
+   * \brief Forwards an edited rule list for one mod to the ApplicationManager.
+   * \param app_id Target app.
+   * \param source_mod_id Mod whose rules changed.
+   * \param rules The complete new rule list.
+   */
+  void onModRulesChanged(int app_id, int source_mod_id, std::vector<ModRule> rules);
+  /*! \brief Opens a ConflictDetailDialog for the mod selected in the deployer list. */
+  void onConflictDetails();
+  /*! \brief fork #10: Starts inline editing of the selected separator's name. */
+  void onRenameSeparator();
+  /*! \brief fork #10: Deletes the selected separator, promoting its children. */
+  void onDeleteSeparator();
+  /*!
+   * \brief Receives the rules for one mod and opens the ManageModRulesDialog.
+   * \param app_id Target app.
+   * \param mod_id The mod whose rules were fetched.
+   * \param rules The current rules for that mod.
+   */
+  void onGetModRules(int app_id, int mod_id, std::vector<ModRule> rules);
+  /*! \brief Opens the ManageGroupsDialog populated with the current app's groups. */
+  void onManageGroups();
+  /*!
+   * \brief Receives all group data for one app and opens the ManageGroupsDialog.
+   * \param app_id Target app.
+   * \param group_names User-visible name for each group.
+   * \param group_notes Notes for each group.
+   * \param group_members Mod ids belonging to each group.
+   * \param active_members Active member mod id for each group.
+   */
+  void onGetGroupData(int app_id,
+                      std::vector<std::string> group_names,
+                      std::vector<std::string> group_notes,
+                      std::vector<std::vector<int>> group_members,
+                      std::vector<int> active_members);
+  /*! \brief Forwards a group rename to the ApplicationManager. */
+  void onGroupRenamed(int app_id, int group, QString name);
+  /*! \brief Forwards a group notes change to the ApplicationManager. */
+  void onGroupNotesChanged(int app_id, int group, QString notes);
+  /*! \brief Forwards a group dissolve request to the ApplicationManager. */
+  void onGroupDissolved(int app_id, int group);
+  /*! \brief Triggers a Witcher 3 script merge for the current deployer. */
+  void onMergeTw3Scripts();
+  /*! \brief Triggers a Witcher 3 input.xml config merge for the current deployer. */
+  void onMergeTw3Config();
+  /*! \brief Requests the Cyberpunk 2077 setup report for the current deployer. */
+  void onCyberpunkSetup();
+  /*! \brief Triggers REDmod layout + deploy for the current deployer. */
+  void onDeployRedmods();
+  /*!
+   * \brief Shows the textual result of a game-specific tool in a message box.
+   * \param title Window title.
+   * \param message The result text.
+   */
+  void onGameToolResult(QString title, QString message);
+  /*!
+   * \brief Confirms with the user and runs a game-specific shell command.
+   * \param name Display name for the command.
+   * \param command The shell command to run.
+   */
+  /*!
+   * \brief Installs the next mod from mo2_pending_mods_ into mo2_pending_app_id_.
+   * Called from onGetModInfo and onMo2ModInstallationComplete during an import.
+   * Does nothing if mo2_pending_mods_ is empty.
+   */
+  void installNextMo2Mod();
+  /*! \brief Opens the MO2 import dialog (fork #45). */
+  void onImportMo2ActionTriggered();
+  /*!
+   * \brief Handles completion of the MO2 import dialog.
+   *
+   * Creates the Limo application and registers all parsed mods in load-order.
+   *
+   * \param app_info    Application configuration built by the dialog.
+   * \param parse_result Parsed mod list from the MO2 instance.
+   */
+  void onImportMo2DialogAccepted(EditApplicationInfo app_info, Mo2ParseResult parse_result);
+  /*!
+   * \brief Exports the current deployer's ordered mod list to a CSV or Markdown file.
+   * Opens a save dialog and writes load order index, mod name, version, enabled state,
+   * tags, and Nexus URL for every mod in the active deployer's load order.
+   * Implements fork issue #7.
+   */
+  void on_actionExport_Mod_List_triggered();
+  /*!
+   * \brief Sets the status of all currently selected mods in the mod list to the given value.
+   * The status is applied for every deployer each mod belongs to, reusing the per-mod
+   * \ref setModStatus signal.
+   * \param status New status. True enables, false disables.
+   */
+  void setBulkModStatus(bool status);
+  /*! \brief Enables all currently selected mods in every deployer they belong to. */
+  void onBulkEnable();
+  /*! \brief Disables all currently selected mods in every deployer they belong to. */
+  void onBulkDisable();
+  /*! \brief Prompts for a manual tag and adds it to all currently selected mods. */
+  void onBulkAddTag();
+  /*! \brief Prompts for a manual tag and removes it from all currently selected mods. */
+  void onBulkRemoveTag();
 
 signals:
   /*!
@@ -1167,7 +1599,7 @@ signals:
    * \param deployer The target Deployer
    * \param mod_id Id of the mod to be removed.
    */
-  void removeModFromDeployer(int app_id, int deployer, int mod_id);
+  void removeModFromDeployer(int app_id, int deployer, void *node_ptr);
   /*!
    * \brief Enables or disables the given mod in the load order for given Deployer
    * for given \ref ModdedApplication "application".
@@ -1186,11 +1618,18 @@ signals:
    * \param to_index Destination index.
    */
   void changeLoadorder(int app_id, int deployer, int from_idx, int to_idx);
+  void commitChanges(int app_id, int deployer);
   /*!
    * \brief Deploys mods using all Deployer objects of one \ref ModdedApplication "application".
    * \param app_id The target \ref ModdedApplication "application".
    */
   void deployMods(int app_id);
+  /*! \brief fork #208: Purge (undeploy) then redeploy every deployer from scratch. */
+  void forceRedeployMods(int app_id);
+  /*! \brief fork #145: Requests the list of prunable outdated archives (answered by onPrunableArchives). */
+  void requestPrunableArchives(int app_id);
+  /*! \brief fork #145: Deletes the given archive files. */
+  void pruneArchives(int app_id, std::vector<std::filesystem::path> paths);
   /*!
    * \brief Deploys mods using given Deployers of one \ref ModdedApplication "application".
    * \param app_id The target \ref ModdedApplication "application".
@@ -1311,6 +1750,24 @@ signals:
    * \param profile The profile to be removed.
    */
   void removeProfile(int app_id, int profile);
+  /*! \brief fork #232: Activates/deactivates a modpack for the application's current profile. */
+  void setPackActive(int app_id, QString pack, bool active);
+  /*! \brief fork #232/#242: Requests the application's pack-info JSON payload. */
+  void getPackInfo(int app_id);
+  /*! \brief fork #242: Creates a new, empty pack. */
+  void addPack(int app_id, QString name, QString notes);
+  /*! \brief fork #242: Removes a pack. */
+  void removePack(int app_id, QString name);
+  /*! \brief fork #242: Renames a pack. */
+  void renamePack(int app_id, QString old_name, QString new_name);
+  /*! \brief fork #242: Sets a pack's notes. */
+  void setPackNotes(int app_id, QString name, QString notes);
+  /*! \brief fork #242: Sets a pack's ordered member mod ids. */
+  void setPackMods(int app_id, QString name, QList<int> mod_ids);
+  /*! \brief fork #232: Creates a new manual tag. */
+  void addManualTag(int app_id, QString tag_name);
+  /*! \brief fork #236: Requests the Steam app ids of all existing applications. */
+  void getSteamAppIds();
   /*!
    * \brief Creates a vector containing the names of all profiles of one
    * \ref ModdedApplication "application".
@@ -1603,4 +2060,115 @@ signals:
    * \param mod_id Target mod.
    */
   void applyModAction(int app_id, int deployer, int action, int mod_id);
+  /*!
+   * \brief Sets the note attached to a mod.
+   * \param app_id Target app.
+   * \param mod_id Target mod.
+   * \param note The new note text.
+   */
+  void setModNote(int app_id, int mod_id, QString note);
+  /*!
+   * \brief fork #199: Sets (or clears, when empty) the user-assigned highlight colour of a mod.
+   * \param app_id Target app.
+   * \param mod_id Target mod.
+   * \param color #rrggbb hex string, or empty to clear.
+   */
+  void setModColor(int app_id, int mod_id, QString color);
+  /*! \brief fork #198: Sets (or clears, when empty) the category of a mod. */
+  void setModCategory(int app_id, int mod_id, QString category);
+  /*! \brief fork #148: Merges the source mods into the target mod, removing the sources. */
+  void mergeMods(int app_id, std::vector<int> source_mod_ids, int target_mod_id);
+  /*! \brief Sets whether update notifications are ignored for a mod. */
+  void setUpdateIgnored(int app_id, int mod_id, bool ignored);
+  /*! \brief Exports a mod's staged files to a zip archive. */
+  void exportModArchive(int app_id, int mod_id, std::filesystem::path target);
+  /*! \brief fork #66: Replaces a mod's files from a local archive, keeping its config. */
+  void updateModFromLocal(int app_id, int mod_id, std::filesystem::path source_archive);
+  /*! \brief fork #54: Creates a named load-order restore point. */
+  void createRestorePoint(int app_id, QString name);
+  /*! \brief fork #54: Requests the restore-point list (answered by onRestorePoints). */
+  void requestRestorePoints(int app_id);
+  /*! \brief fork #54: Restores the load order from the given restore point. */
+  void restoreRestorePoint(int app_id, int index);
+  /*! \brief fork #54: Deletes the given restore point. */
+  void deleteRestorePoint(int app_id, int index);
+  /*! \brief fork #202: Requests plugin ESM/ESL flag info (answered by onPluginFlags). */
+  void requestPluginFlags(int app_id);
+  /*! \brief fork #49: Requests a dry-run deployment preview (answered by onDeploymentPlans). */
+  void requestDeploymentPreview(int app_id);
+  /*! \brief fork #212: Requests LOOT dirty/clean plugin info (answered by onPluginCleanInfo). */
+  void requestPluginCleanInfo(int app_id);
+  /*! \brief fork #59: Sets the Witcher 3 vanilla scripts root used for 3-way script merges. */
+  void setTw3VanillaScriptsRoot(int app_id, QString path);
+  /*! \brief fork #81: Re-scans reverse deployers so externally produced files appear. */
+  void refreshReverseDeployers(int app_id);
+  /*!
+   * \brief Pins or unpins the version of a mod.
+   * \param app_id Target app.
+   * \param mod_id Target mod.
+   * \param pinned If true: pin the mod to its current version, else remove the pin.
+   */
+  void setModPinned(int app_id, int mod_id, bool pinned);
+  /*!
+   * \brief Requests the dependency/conflict rules for one mod. Answered by sendModRules.
+   * \param app_id Target app.
+   * \param mod_id Target mod.
+   */
+  void getModRulesFor(int app_id, int mod_id);
+  /*!
+   * \brief Replaces the complete rule list for one mod.
+   * \param app_id Target app.
+   * \param source_mod_id Mod whose rules are set.
+   * \param rules The new rule list.
+   */
+  void setModRulesFor(int app_id, int source_mod_id, std::vector<ModRule> rules);
+  /*!
+   * \brief Requests all version-group data for one app. Answered by sendGroupData.
+   * \param app_id Target app.
+   */
+  void getGroupData(int app_id);
+  /*!
+   * \brief Sets the user-visible name of a group.
+   * \param app_id Target app.
+   * \param group Target group.
+   * \param name The new name.
+   */
+  void setGroupName(int app_id, int group, QString name);
+  /*!
+   * \brief Sets the notes of a group.
+   * \param app_id Target app.
+   * \param group Target group.
+   * \param notes The new notes.
+   */
+  void setGroupNotes(int app_id, int group, QString notes);
+  /*!
+   * \brief Dissolves a group by removing every mod from it.
+   * \param app_id Target app.
+   * \param group Target group.
+   */
+  void dissolveGroup(int app_id, int group);
+  /*!
+   * \brief Requests a Witcher 3 script merge for one deployer.
+   * \param app_id Target app.
+   * \param deployer Target deployer.
+   */
+  void mergeTw3Scripts(int app_id, int deployer);
+  /*!
+   * \brief Requests a Witcher 3 input.xml config merge for one deployer.
+   * \param app_id Target app.
+   * \param deployer Target deployer.
+   */
+  void mergeTw3Config(int app_id, int deployer);
+  /*!
+   * \brief Requests the Cyberpunk 2077 setup report for one deployer.
+   * \param app_id Target app.
+   * \param deployer Target deployer.
+   */
+  void getCyberpunkSetupInfo(int app_id, int deployer);
+  /*!
+   * \brief Requests REDmod layout + deploy for one deployer.
+   * \param app_id Target app.
+   * \param deployer Target deployer.
+   */
+  void deployRedMods(int app_id, int deployer);
 };

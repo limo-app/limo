@@ -33,10 +33,7 @@
             config.allowUnfree = true;
           };
 
-          packages.default = pkgs.limo.overrideAttrs {
-            src = ./.;
-            meta.mainProgram = "limo";
-          };
+          packages.default = pkgs.callPackage ./package.nix { };
 
           make-shells.default = {
             packages =

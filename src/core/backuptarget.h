@@ -42,5 +42,5 @@ struct BackupTarget
    * \param other BackupTarget to compare this to.
    * \return True only if every member of this is equal to the respective member in other.
    */
-  bool operator==(const BackupTarget& other) const;
+  bool operator==(const BackupTarget& other) const = default;
 };

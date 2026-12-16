@@ -1,6 +1,8 @@
 #include "settingsdialog.h"
 #include "../core/log.h"
+#ifdef LIMO_WITH_LOOT
 #include "../core/lootdeployer.h"
+#endif
 #include "../core/nexus/api.h"
 #include "addapikeydialog.h"
 #include "changeapipwdialog.h"
@@ -48,6 +50,7 @@ void SettingsDialog::init()
     settings.value("ask_remove_tool", true).toBool() ? Qt::Checked : Qt::Unchecked);
   ui->log_level_box->setCurrentIndex(settings.value("log_level", Log::LogLevel::LOG_INFO).toInt() -
                                      2);
+#ifdef LIMO_WITH_LOOT
   ui->fo3_url_field->setText(
     settings.value("fo3_url", LootDeployer::DEFAULT_LIST_URLS.at(loot::GameType::fo3).c_str())
       .toString());
@@ -81,11 +84,32 @@ void SettingsDialog::init()
       .toString());
   ui->prelude_list_url_field->setText(
     settings.value("prelude_url", LootDeployer::DEFAULT_PRELUDE_URL.c_str()).toString());
+#endif
   ui->show_warning_cb->setCheckState(
     settings.value("log_on_warning", true).toBool() ? Qt::Checked : Qt::Unchecked);
   ui->show_error_cb->setCheckState(settings.value("log_on_error", true).toBool() ? Qt::Checked
                                                                                  : Qt::Unchecked);
   ui->deploy_for_box->setCurrentIndex(settings.value("deploy_for_all", true).toBool() ? 0 : 1);
+  ui->theme_box->setCurrentIndex(settings.value("theme", 0).toInt());
+  // fork #22: Map the stored "language" locale string onto the combo entries.
+  // Empty / "system" selects the first entry (system default).
+  {
+    const QString language = settings.value("language", QString()).toString();
+    int language_index = ui->language_box->findData(language);
+    if(language_index < 0)
+    {
+      const QStringList language_codes = { "system", "en" };
+      language_index = language_codes.indexOf(language);
+    }
+    ui->language_box->setCurrentIndex(language_index < 0 ? 0 : language_index);
+  }
+  // fork #140
+  ui->download_speed_limit_box->setValue(settings.value("download_speed_limit_kbps", 0).toInt());
+  // fork #233: experimental ModHub paste-a-link importer (off by default).
+  ui->experimental_modhub_cb->setChecked(
+    settings.value("experimental_modhub_import", false).toBool());
+  // issue #239: optional GitHub token for the URL importer's rate limit.
+  ui->github_token_field->setText(settings.value("github_token", "").toString());
 
   settings.beginGroup("nexus");
   ui->premium_user_label->setText(
@@ -118,34 +142,54 @@ void SettingsDialog::on_buttonBox_accepted()
   QSettings settings(QCoreApplication::applicationName());
 
   settings.setValue("fo3_url", ui->fo3_url_field->text());
-  LootDeployer::LIST_URLS[loot::GameType::fo3] = ui->fo3_url_field->text().toStdString();
   settings.setValue("fo4_url", ui->fo4_url_field->text());
-  LootDeployer::LIST_URLS[loot::GameType::fo4] = ui->fo4_url_field->text().toStdString();
   settings.setValue("fo4vr_url", ui->fo4vr_url_field->text());
-  LootDeployer::LIST_URLS[loot::GameType::fo4vr] = ui->fo4vr_url_field->text().toStdString();
   settings.setValue("fonv_url", ui->fonv_url_field->text());
-  LootDeployer::LIST_URLS[loot::GameType::fonv] = ui->fonv_url_field->text().toStdString();
   settings.setValue("starfield_url", ui->starfield_url_field->text());
+  settings.setValue("tes3_url", ui->tes3_url_field->text());
+  settings.setValue("tes4_url", ui->tes4_url_field->text());
+  settings.setValue("tes5_url", ui->tes5_url_field->text());
+  settings.setValue("tes5se_url", ui->tes5se_url_field->text());
+  settings.setValue("tes5vr_url", ui->tes5vr_url_field->text());
+  settings.setValue("prelude_url", ui->prelude_list_url_field->text());
+#ifdef LIMO_WITH_LOOT
+  LootDeployer::LIST_URLS[loot::GameType::fo3] = ui->fo3_url_field->text().toStdString();
+  LootDeployer::LIST_URLS[loot::GameType::fo4] = ui->fo4_url_field->text().toStdString();
+  LootDeployer::LIST_URLS[loot::GameType::fo4vr] = ui->fo4vr_url_field->text().toStdString();
+  LootDeployer::LIST_URLS[loot::GameType::fonv] = ui->fonv_url_field->text().toStdString();
   LootDeployer::LIST_URLS[loot::GameType::starfield] =
     ui->starfield_url_field->text().toStdString();
-  settings.setValue("tes3_url", ui->tes3_url_field->text());
   LootDeployer::LIST_URLS[loot::GameType::tes3] = ui->tes3_url_field->text().toStdString();
-  settings.setValue("tes4_url", ui->tes4_url_field->text());
   LootDeployer::LIST_URLS[loot::GameType::tes4] = ui->tes4_url_field->text().toStdString();
-  settings.setValue("tes5_url", ui->tes5_url_field->text());
   LootDeployer::LIST_URLS[loot::GameType::tes5] = ui->tes5_url_field->text().toStdString();
-  settings.setValue("tes5se_url", ui->tes5se_url_field->text());
   LootDeployer::LIST_URLS[loot::GameType::tes5se] = ui->tes5se_url_field->text().toStdString();
-  settings.setValue("tes5vr_url", ui->tes5vr_url_field->text());
   LootDeployer::LIST_URLS[loot::GameType::tes5vr] = ui->tes5vr_url_field->text().toStdString();
-  settings.setValue("prelude_url", ui->prelude_list_url_field->text());
   LootDeployer::PRELUDE_URL = ui->prelude_list_url_field->text().toStdString();
+#endif
 
   Log::log_level = static_cast<Log::LogLevel>(ui->log_level_box->currentIndex() + 2);
-  settings.setValue("log_level", Log::log_level);
+  settings.setValue("log_level", Log::log_level.load());
 
   deploy_all_ = ui->deploy_for_box->currentIndex() == 0;
   settings.setValue("deploy_for_all", deploy_all_);
+
+  settings.setValue("theme", ui->theme_box->currentIndex());
+
+  // fork #22: Store the selected UI language as a locale string. Index 0 is the
+  // system default (empty), index 1 is English ("en"). Takes effect on restart.
+  {
+    const QStringList language_codes = { "", "en" };
+    const int language_index = ui->language_box->currentIndex();
+    settings.setValue("language",
+                      language_index >= 0 && language_index < language_codes.size()
+                        ? language_codes.at(language_index)
+                        : QString());
+  }
+
+  // fork #140
+  settings.setValue("download_speed_limit_kbps", ui->download_speed_limit_box->value());
+  settings.setValue("experimental_modhub_import", ui->experimental_modhub_cb->isChecked());
+  settings.setValue("github_token", ui->github_token_field->text().trimmed());
 
   log_on_error_ = ui->show_error_cb->isChecked();
   settings.setValue("log_on_error", log_on_error_);

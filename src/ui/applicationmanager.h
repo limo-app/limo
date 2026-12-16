@@ -16,7 +16,80 @@
 #include <QDebug>
 #include <QObject>
 #include <QStandardPaths>
+#include <QTimer>
+#include <atomic>
 #include <filesystem>
+#include <mutex>
+#include <vector>
+
+
+// fork #8: persistent download queue with progress and retry.
+/*!
+ * \brief A single, serializable entry of the persistent download queue.
+ *
+ * One of these is created for every requested download. They are persisted to a JSON
+ * file (see ApplicationManager::saveDownloadQueue) so that queued or incomplete
+ * downloads survive a restart of the application.
+ */
+struct DownloadQueueItem
+{
+  /*! \brief Lifecycle state of a queued download. */
+  enum Status
+  {
+    /*! \brief Waiting to be started. */
+    queued = 0,
+    /*! \brief Currently downloading. */
+    active = 1,
+    /*! \brief Finished successfully. */
+    done = 2,
+    /*! \brief Failed (network error, bad response, ...). May be retried. */
+    failed = 3,
+    /*! \brief Cancelled by the user. */
+    cancelled = 4
+  };
+
+  /*! \brief Stable id assigned by Limo, unique within a queue file. */
+  int id = -1;
+  /*! \brief Target application id this download belongs to. */
+  int app_registration_id = -1;
+  std::string remote_file_name;
+  std::string name_overwrite;
+  /*! \brief Remote source URL (mod page url) used to (re)request the download. */
+  std::string remote_source = "";
+  /*! \brief Remote request URL (if the request came from an nxm handler). */
+  std::string remote_request_url = "";
+  /*! \brief Remote mod id, if known. */
+  long remote_mod_id = -1;
+  /*! \brief Remote file id, if known. */
+  long remote_file_id = -1;
+  /*!
+   * \brief Pre-resolved direct download URL (fork #114 OMM repos / fork #233 paste-a-link).
+   * When set, the download skips the Nexus URL resolution entirely.
+   */
+  std::string remote_download_url = "";
+  /*! \brief Optional User-Agent for the download (fork #233; empty = default). */
+  std::string download_user_agent = "";
+  /*! \brief Optional Referer for the download (fork #233; empty = none). */
+  std::string download_referer = "";
+  /*! \brief Directory the file is downloaded into. */
+  std::string target_path = "";
+  /*! \brief Human readable display name (file name or mod name). */
+  std::string name = "";
+  /*! \brief Version overwrite to apply once installed. */
+  std::string version_overwrite = "";
+  /*! \brief Group the download should be added to after installation (-1 = none). */
+  int target_group_id = -1;
+  /*! \brief Current status. */
+  Status status = queued;
+  /*! \brief Bytes downloaded so far. */
+  long long bytes_done = 0;
+  /*! \brief Total bytes to download (0 if unknown). */
+  long long bytes_total = 0;
+  /*! \brief Current download speed in bytes/second (0 if unknown/not active). */
+  double speed = 0.0;
+  /*! \brief Number of times this item has been retried. */
+  int retry_count = 0;
+};
 
 
 /*!
@@ -48,6 +121,36 @@ public:
    * the internal state from that file. Else: Creates a new settings file.
    */
   void init();
+  // ---- fork #47: scheduled / startup automatic mod-update checks --------------
+  /*!
+   * \brief Enables or disables automatic mod-update checks and persists the configuration.
+   *
+   * When enabled, a periodic timer re-runs the existing NexusMods update check
+   * (\ref checkForModUpdates) for the active app every \p interval_hours hours, reusing
+   * the normal "updates available" signalling. The setting is stored via QSettings under
+   * the keys \c auto_update_check_enabled and \c auto_update_check_interval_hours. Disabled
+   * by default.
+   *
+   * Safe to call from any thread: the actual timer (re)configuration is marshalled onto the
+   * thread that owns this object, so the periodic check runs on the worker thread (the
+   * existing async path) rather than blocking the caller.
+   * \param enabled Whether automatic update checks should run.
+   * \param interval_hours Hours between checks. Values below 1 are clamped to 1.
+   */
+  void setAutoUpdateCheck(bool enabled, int interval_hours);
+  /*! \brief Returns whether automatic update checks are currently enabled. */
+  bool autoUpdateCheckEnabled() const;
+  /*! \brief Returns the configured interval, in hours, between automatic update checks. */
+  int autoUpdateCheckIntervalHours() const;
+  /*!
+   * \brief Sets the app whose mods are targeted by automatic update checks.
+   *
+   * This is normally the currently active app in the UI. If never set, automatic checks
+   * default to app 0.
+   * \param app_id Target app id.
+   */
+  void setAutoUpdateCheckApp(int app_id);
+  // ---- End fork #47 ----------------------------------------------------------
   /*!
    * \brief Sends a log message to the logging window.
    * \param log_level Type of message.
@@ -61,12 +164,68 @@ public:
   std::string toString() const;
   /*! \brief Returns the number of managed \ModdedApplication "applications". */
   int getNumApplications() const;
+  int getAppRegistrationId(int app_index) const;
+  int findAppIndex(int registration_id) const;
+  /*!
+   * \brief fork #24: Minimal synchronous passthrough used by the save-game manager to obtain
+   * a suggested saves directory for the given app (its staging directory).
+   * \param app_id Target app id.
+   * \return The app's staging directory, or an empty string if the id is invalid.
+   */
+  std::string getStagingDir(int app_id) const;
   /*!
    * \brief Returns the number of profiles for one application.
    * \param app_id Application for which to get the number of profiles.
    * \return The number.
    */
   int getNumProfiles(int app_id) const;
+
+  // ---- Headless CLI helpers (fork #44) ----------------------------------------
+  /*!
+   * \brief Returns the deployer names for the given application directly.
+   *  Used by the headless CLI so no signal/slot round-trip is needed.
+   * \param app_id Target application.
+   * \return Vector of deployer names, or empty vector if app_id is invalid.
+   */
+  std::vector<std::string> getCliDeployerNames(int app_id) const;
+  /*!
+   * \brief Returns ModInfo for every installed mod of the given application directly.
+   * \param app_id Target application.
+   * \return Vector of ModInfo, or empty vector if app_id is invalid.
+   */
+  std::vector<ModInfo> getCliModInfo(int app_id) const;
+  /*!
+   * \brief Returns the profile names for the given application directly.
+   * \param app_id Target application.
+   * \return Vector of profile names, or empty vector if app_id is invalid.
+   */
+  std::vector<std::string> getCliProfileNames(int app_id) const;
+  /*!
+   * \brief Returns AppInfo for the given application directly.
+   * \param app_id Target application.
+   * \return AppInfo, or default-constructed AppInfo if app_id is invalid.
+   */
+  AppInfo getCliAppInfo(int app_id) const;
+  /*!
+   * \brief Returns the load order (mod-id, enabled) for the given deployer directly.
+   * \param app_id Target application.
+   * \param deployer Target deployer.
+   * \return Vector of (mod ID or autonomous row, enabled, name) tuples.
+   */
+  std::vector<std::tuple<int, bool, std::string>> getCliLoadorder(int app_id, int deployer);
+  /*!
+   * \brief Returns the modpacks for the given application directly.
+   * \param app_id Target application.
+   * \return Vector of packs, or empty if app_id is invalid.
+   */
+  std::vector<Pack> getCliPacks(int app_id) const;
+  /*!
+   * \brief Returns the names of the currently active modpacks for the given application directly.
+   * \param app_id Target application.
+   * \return Names of active packs, or empty if app_id is invalid.
+   */
+  std::vector<std::string> getCliActivePacks(int app_id) const;
+  // ---- End headless CLI helpers ------------------------------------------------
   /*!
    * \brief Enable or disable throwing exceptions.
    * \param enabled New status.
@@ -332,8 +491,61 @@ private:
 
   /*! \brief Contains every ModdedApplication handled by this object. */
   std::vector<ModdedApplication> apps_;
+  std::vector<std::filesystem::path> registered_app_paths_;
+  std::vector<int> app_registration_ids_;
   /*! \brief If true: Do not catch exceptions. */
   bool throw_exceptions_ = false;
+
+  // ---- fork #8: persistent download queue state ------------------------------
+  /*! \brief All known download queue items (queued/active/done/failed/cancelled). */
+  std::vector<DownloadQueueItem> download_queue_;
+  /*! \brief Guards download_queue_ (download runs off the UI thread). */
+  std::mutex download_queue_mutex_;
+  /*! \brief Next id to assign to a new queue item. */
+  int next_download_id_ = 0;
+  /*! \brief Id of the item currently being downloaded, or -1 if none. */
+  int active_download_id_ = -1;
+  /*! \brief Set to true to request cancellation of the active download. */
+  bool cancel_active_download_ = false;
+  /*! \brief JSON file name used to persist the download queue. */
+  static inline constexpr char DOWNLOAD_QUEUE_FILE_NAME[] = "lmm_queue.json";
+  /*! \brief Subdirectory (relative to staging) used for downloads. */
+  static inline constexpr char DOWNLOAD_DIR_NAME[] = "_download";
+
+  /*!
+   * \brief Returns the path to the download queue JSON file. Uses the first
+   * application's download directory if available, otherwise the user app-data dir.
+   */
+  std::filesystem::path getDownloadQueuePath() const;
+  /*! \brief Writes download_queue_ to disk. Caller must hold download_queue_mutex_. */
+  void saveDownloadQueueLocked();
+  /*! \brief Reads download_queue_ from disk (called on startup). */
+  void loadDownloadQueue();
+  /*! \brief Emits downloadQueueChanged with a copy of download_queue_. */
+  void emitDownloadQueueLocked();
+  /*!
+   * \brief Builds an ImportModInfo for downloading the given queue item.
+   * \param item The queue item.
+   * \return The constructed ImportModInfo.
+   */
+  ImportModInfo importInfoForItem(const DownloadQueueItem& item) const;
+  /*! \brief Runs the download for the item with the given id (worker thread). */
+  void runDownloadForId(int id);
+
+public:
+  /*!
+   * \brief Reports progress for the active download. Called from performDownload.
+   * \param bytes_done Bytes downloaded so far.
+   * \param bytes_total Total bytes (0 if unknown).
+   * \param speed Current speed in bytes/second.
+   * \return False if the active download should abort (cancellation requested).
+   */
+  bool reportDownloadProgress(long long bytes_done, long long bytes_total, double speed);
+  /*! \brief Returns true if cancellation of the active download was requested. */
+  bool downloadCancelRequested();
+
+private:
+  // ---- End fork #8 -----------------------------------------------------------
 
   /*!
    * \brief Updates the settings file with the current state of this object.
@@ -387,8 +599,51 @@ private:
    */
   void handleParseError(std::string path, std::string message);
 
+  // ---- fork #47: scheduled / startup automatic mod-update checks --------------
+  /*!
+   * \brief Loads the persisted auto-update-check configuration from QSettings and,
+   * if enabled, starts the periodic timer. Called from \ref init.
+   *
+   * If enabled, an initial startup check is scheduled (deferred onto the owning thread's
+   * event loop) so the active app is checked shortly after launch without blocking init.
+   */
+  void initAutoUpdateCheck();
+  /*!
+   * \brief (Re)configures the periodic update-check timer to match the current
+   * enabled flag and interval. Must run on the thread that owns this object.
+   */
+  void applyAutoUpdateCheckConfig();
+  /*!
+   * \brief Timer callback: runs the existing update check for the configured app.
+   *
+   * This executes on the worker thread that owns the timer, i.e. the same async path used
+   * by the manual update check, and reuses \ref checkForModUpdates so the regular
+   * "updates available" signalling fires. It does nothing while another check is in flight.
+   */
+  void runScheduledUpdateCheck();
+  // ---- End fork #47 ----------------------------------------------------------
+
   /*! \brief Counter for the number of instances of this class. */
   inline static int number_of_instances_ = 0;
+  // ---- fork #47: scheduled / startup automatic mod-update checks --------------
+  /*! \brief Drives the periodic automatic update check. Owned by, and fires on, this
+   *  object's thread; null until \ref init. */
+  QTimer* auto_update_timer_ = nullptr;
+  /*! \brief Whether automatic update checks are enabled. Atomic: written on this object's own
+   *  thread (see \ref setAutoUpdateCheck) but read from arbitrary caller threads via the getters. */
+  std::atomic<bool> auto_update_check_enabled_ = false;
+  /*! \brief Hours between automatic update checks (minimum 1). Atomic for the same cross-thread
+   *  read reason as \ref auto_update_check_enabled_. */
+  std::atomic<int> auto_update_check_interval_hours_ = 24;
+  /*! \brief App targeted by automatic update checks (the active app). */
+  int auto_update_check_app_id_ = 0;
+  /*! \brief Guards against overlapping scheduled checks. */
+  bool auto_update_check_in_progress_ = false;
+  /*! \brief QSettings key: auto-update-check enabled flag. */
+  static constexpr auto AUTO_UPDATE_ENABLED_KEY = "auto_update_check_enabled";
+  /*! \brief QSettings key: auto-update-check interval in hours. */
+  static constexpr auto AUTO_UPDATE_INTERVAL_KEY = "auto_update_check_interval_hours";
+  // ---- End fork #47 ----------------------------------------------------------
 
 private:
   /*!
@@ -411,6 +666,20 @@ signals:
    */
   void sendModInfo(std::vector<ModInfo> mod_info);
   /*!
+   * \brief fork #232/#242: Emitted in response to \ref getPackInfo with a JSON payload
+   * describing the app's packs, their members/notes, the active set and the app's mods.
+   */
+  void sendPackInfo(QString json);
+  /*!
+   * \brief fork #145: Emitted in response to \ref requestPrunableArchives.
+   * \param archives The prunable archive files.
+   * \param total_size Total size to be freed, in bytes.
+   * \param app_id The app the result is for.
+   */
+  void sendPrunableArchives(std::vector<PrunableArchive> archives,
+                            unsigned long total_size,
+                            int app_id);
+  /*!
    * \brief Sends the load order for one deployer of one \ref ModdedApplication "application".
    * \param loadorder The load order.
    */
@@ -428,6 +697,12 @@ signals:
    * ModdedApplication "application".
    */
   void sendApplicationNames(QStringList names, QStringList icon_paths, bool is_new);
+  /*!
+   * \brief fork #236: Emitted in response to \ref getSteamAppIds with the Steam app ids of
+   * every existing application (-1 for non-Steam apps). Used to skip already-added games in
+   * the "Add all supported" batch import.
+   */
+  void sendSteamAppIds(QList<int> ids);
   /*!
    *  \brief Emitted after potentially slow operations, e.g. installing a mod, are completed.
    *  \param message Status message to show in the main window.
@@ -501,6 +776,14 @@ signals:
   /*! \brief Signals a failed download. */
   void downloadFailed();
   /*!
+   * \brief fork #8: Emitted whenever the persistent download queue changes
+   * (item added/removed, progress, status change). Carries a full snapshot so the
+   * DownloadsWidget can rebuild itself. Marshalled to the UI thread via a queued
+   * connection.
+   * \param queue Snapshot of all current queue items.
+   */
+  void downloadQueueChanged(std::vector<DownloadQueueItem> queue);
+  /*!
    * \brief Signals mod installation has been completed.
    * \param success If true: Installation was successful.
    */
@@ -522,6 +805,56 @@ signals:
    * \param deploy If True: Deploy mods after checking, else: Undeploy mods.
    */
   void externalChangesHandled(int app_id, int deployer, int num_deployers, bool deploy);
+  /*!
+   * \brief Sends the dependency/conflict rules for one mod.
+   * \param app_id Target app.
+   * \param mod_id The mod whose rules these are.
+   * \param rules The rules for that mod.
+   */
+  void sendModRules(int app_id, int mod_id, std::vector<ModRule> rules);
+  /*!
+   * \brief Sends all version-group data for one app.
+   * \param app_id Target app.
+   * \param group_names User-visible name for each group.
+   * \param group_notes Notes for each group.
+   * \param group_members Mod ids belonging to each group.
+   * \param active_members Active member mod id for each group.
+   */
+  void sendGroupData(int app_id,
+                     std::vector<std::string> group_names,
+                     std::vector<std::string> group_notes,
+                     std::vector<std::vector<int>> group_members,
+                     std::vector<int> active_members);
+  /*!
+   * \brief Sends the textual result of a game-specific tool (merge / setup) to the UI.
+   * \param title Title for the result window.
+   * \param message The result text.
+   */
+  void sendGameToolResult(QString title, QString message);
+  /*!
+   * \brief Sends the deploy restore points for one app to the UI. // fork #54
+   * \param restore_points Metadata for every stored restore point (index = position).
+   * \param app_id Target app.
+   */
+  void sendRestorePoints(std::vector<RestorePoint> restore_points, int app_id);
+  /*!
+   * \brief fork #202: Emitted in response to requestPluginFlags.
+   * \param plugins Per-plugin ESM/ESL flag info.
+   * \param app_id Target app.
+   */
+  void sendPluginFlags(std::vector<PluginDeployer::PluginFlagInfo> plugins, int app_id);
+  /*!
+   * \brief fork #212: Emitted in response to requestPluginCleanInfo.
+   * \param plugins Per-plugin LOOT dirty/clean info.
+   * \param app_id Target app.
+   */
+  void sendPluginCleanInfo(std::vector<PluginCleanInfoView> plugins, int app_id);
+  /*!
+   * \brief fork #49: Emitted in response to requestDeploymentPreview.
+   * \param plans Per-deployer dry-run deployment plans.
+   * \param app_id Target app.
+   */
+  void sendDeploymentPlans(std::vector<Deployer::DeploymentPlan> plans, int app_id);
 
 public slots:
   /*!
@@ -556,6 +889,12 @@ public slots:
    */
   void unDeployMods(int app_id);
   /*!
+   * \brief fork #208: Undeploys every deployer and then deploys from scratch (purge +
+   * redeploy), to recover from drift or external tampering.
+   * \param app_id Target app.
+   */
+  void forceRedeployMods(int app_id);
+  /*!
    * \brief Undeploys mods for given deployers and given application.
    * \param app_id Target application.
    * \param deployer_ids Target deployers.
@@ -579,14 +918,29 @@ public slots:
    */
   void uninstallMods(int app_id, std::vector<int> mod_ids, std::string installer_type);
   /*!
-   * \brief Moves a mod from one position in the load order to another for given Deployer
-   * for given \ref ModdedApplication "application".
+   * \brief Merges the staged files of multiple source mods into one target mod, then removes the
+   * source mods. (fork #148)
    * \param app_id The target \ref ModdedApplication "application".
-   * \param deployer The target Deployer.
-   * \param from_index Index of mod to be moved.
-   * \param to_index Destination index.
+   * \param source_mod_ids Ids of the mods to merge. Must include target_mod_id.
+   * \param target_mod_id Id of the mod that receives all merged files and is kept.
    */
-  void changeLoadorder(int app_id, int deployer, int from_idx, int to_idx);
+  void mergeMods(int app_id, std::vector<int> source_mod_ids, int target_mod_id);
+  /*!
+   * \brief Sets whether update notifications are ignored for the given mod.
+   * \param app_id App containing the mod.
+   * \param mod_id Target mod.
+   * \param ignored If true, update notifications for this mod stay suppressed until toggled off.
+   */
+  void setUpdateIgnored(int app_id, int mod_id, bool ignored);
+  /*!
+   * \brief Exports the staged files of the given mod to a zip archive.
+   * \param app_id App containing the mod.
+   * \param mod_id Target mod.
+   * \param target Destination archive path.
+   */
+  void exportModArchive(int app_id, int mod_id, std::filesystem::path target);
+  void commitChanges(int app_id, int deployer);
+  void movePlugin(int app_id, int deployer, int from, int to);
   /*!
    * \brief Updates which \ref Deployer "deployer" should manage given mods.
    * \param app_id The target \ref ModdedApplication "application".
@@ -602,7 +956,7 @@ public slots:
    * \param deployer The target Deployer
    * \param mod_id Id of the mod to be removed.
    */
-  void removeModFromDeployer(int app_id, int deployer, int mod_id);
+  void removeNodeFromDeployer(int app_id, int deployer, void *node_ptr);
   /*!
    * \brief Enables or disables the given mod in the load order for given Deployer
    * for given \ref ModdedApplication "application".
@@ -652,12 +1006,24 @@ public slots:
    */
   void getApplicationNames(bool is_new);
   /*!
+   * \brief fork #236: Emits \ref sendSteamAppIds with every existing application's Steam app id.
+   */
+  void getSteamAppIds();
+  /*!
    * \brief Setter for a mod name.
    * \param app_id The target \ref ModdedApplication "application".
    * \param mod_id Target mod.
    * \param new_name The new name.
    */
   void changeModName(int app_id, int mod_id, QString new_name);
+  /*!
+   * \brief Replaces a mod's staged files from a local archive without performing a full reinstall,
+   * keeping all of the mod's Limo configuration intact. (fork #66)
+   * \param app_id The target \ref ModdedApplication "application".
+   * \param mod_id Target mod whose files should be replaced.
+   * \param source_archive Path to the archive (or directory) containing the new files.
+   */
+  void updateModFromLocal(int app_id, int mod_id, std::filesystem::path source_archive);
   /*!
    * \brief Checks for file conflicts of given mod with all other mods in the load order for
    * one Deployer of one \ref ModdedApplication "application". Emits \ref sendFileConflicts
@@ -715,6 +1081,30 @@ public slots:
    * \param profile The new profile.
    */
   void setProfile(int app_id, int profile);
+  /*!
+   * \brief fork #232: Activates or deactivates a modpack for the given application's current
+   * profile, recomputing the enabled set as the union of all active packs.
+   * \param app_id The target application.
+   * \param pack   Name of the pack (manual tag) to toggle.
+   * \param active Whether the pack should be active.
+   */
+  void setPackActive(int app_id, QString pack, bool active);
+  /*! \brief fork #242: Creates a new, empty pack. */
+  void addPack(int app_id, QString name, QString notes);
+  /*! \brief fork #242: Removes a pack. */
+  void removePack(int app_id, QString name);
+  /*! \brief fork #242: Renames a pack. */
+  void renamePack(int app_id, QString old_name, QString new_name);
+  /*! \brief fork #242: Sets a pack's notes. */
+  void setPackNotes(int app_id, QString name, QString notes);
+  /*! \brief fork #242: Sets a pack's ordered member mod ids. */
+  void setPackMods(int app_id, QString name, QList<int> mod_ids);
+  /*!
+   * \brief fork #232/#242: Emits \ref sendPackInfo with a JSON payload of the application's
+   * packs, members, notes, the active set and the app's mods.
+   * \param app_id The target application.
+   */
+  void getPackInfo(int app_id);
   /*!
    * \brief Adds a new profile to one \ref ModdedApplication "application" and optionally
    * copies it's load order from an existing profile.
@@ -976,6 +1366,32 @@ public slots:
    * \param info Contains either a nxm URL or nexus mod and file ids.
    */
   void downloadMod(ImportModInfo info);
+  // ---- fork #8: persistent download queue ------------------------------------
+  /*!
+   * \brief Emits the current state of the persistent download queue via
+   * \ref downloadQueueChanged. Used by the DownloadsWidget to (re)populate itself.
+   */
+  void requestDownloadQueue();
+  /*!
+   * \brief Cancels a queued or active download.
+   *
+   * If the item is currently downloading it is aborted at the next progress callback;
+   * otherwise it is simply marked as cancelled. Cancelled items remain in the queue
+   * (so the user can still retry them) until removed.
+   * \param id Id of the queue item to cancel.
+   */
+  void cancelDownload(int id);
+  /*!
+   * \brief Re-queues a failed/cancelled download and starts it.
+   * \param id Id of the queue item to retry.
+   */
+  void retryDownload(int id, int selected_app);
+  /*!
+   * \brief Removes a finished/failed/cancelled item from the queue.
+   * \param id Id of the queue item to remove.
+   */
+  void removeDownload(int id);
+  // ---- End fork #8 -----------------------------------------------------------
   /*!
    * \brief Checks for available mod updates on NexusMods.
    * \param app_id App for which mod updates are to be checked.
@@ -1033,6 +1449,11 @@ public slots:
    */
   void updateIgnoredFiles(int app_id, int deployer);
   /*!
+   * \brief fork #81: Re-scans reverse deployers so externally produced files appear.
+   * \param app_id Target app.
+   */
+  void refreshReverseDeployers(int app_id);
+  /*!
    * \brief Adds the given mod to the ignore list of the given ReverseDeployer.
    * \param app_id Target app.
    * \param deployer Target deployer.
@@ -1047,4 +1468,202 @@ public slots:
    * \param mod_id Target mod.
    */
   void applyModAction(int app_id, int deployer, int action, int mod_id);
+  /*!
+   * \brief Sets the note attached to a mod.
+   * \param app_id Target app.
+   * \param mod_id Target mod.
+   * \param note The new note text.
+   */
+  void setModNote(int app_id, int mod_id, QString note);
+  // fork #199: per-mod highlight colour labels.
+  /*!
+   * \brief Sets the highlight colour attached to a mod. An empty string clears the colour.
+   * \param app_id Target app.
+   * \param mod_id Target mod.
+   * \param color The new colour as a hex string (e.g. "#ff0000"), or empty to clear.
+   */
+  void setModColor(int app_id, int mod_id, QString color);
+  /*!
+   * \brief Returns the highlight colour for a mod, or an empty string if none is set.
+   * \param app_id Target app.
+   * \param mod_id Target mod.
+   * \return The colour as a hex string, or an empty string.
+   */
+  QString getModColor(int app_id, int mod_id);
+  /*!
+   * \brief Returns the highlight colours for all mods of the given app as a mod-id -> hex map.
+   * \param app_id Target app.
+   * \return Map of mod id to hex colour string. Empty if the app id is invalid.
+   */
+  std::map<int, std::string> getModColors(int app_id);
+  // fork #198: per-mod free-text categories.
+  /*!
+   * \brief Sets the category attached to a mod. An empty string clears the category.
+   * \param app_id Target app.
+   * \param mod_id Target mod.
+   * \param category The new category text, or empty to clear.
+   */
+  void setModCategory(int app_id, int mod_id, QString category);
+  /*!
+   * \brief Returns the category for a mod, or an empty string if none is set.
+   * \param app_id Target app.
+   * \param mod_id Target mod.
+   * \return The category text, or an empty string.
+   */
+  QString getModCategory(int app_id, int mod_id);
+  // fork #145: bulk prune of outdated mod archive versions.
+  /*!
+   * \brief Returns the downloaded archives belonging to outdated mod versions which can be
+   * safely deleted, together with the total size to be freed in bytes.
+   * \param app_id Target app.
+   * \return A pair of: the list of prunable archives and the total freed size in bytes. Empty
+   * if the app id is invalid.
+   */
+  std::pair<std::vector<PrunableArchive>, unsigned long> getPrunableArchives(int app_id);
+  /*!
+   * \brief fork #145: Computes the prunable archives for an app and emits the result via
+   * \ref sendPrunableArchives, so the UI can confirm before deleting (async-friendly).
+   * \param app_id Target app.
+   */
+  void requestPrunableArchives(int app_id);
+  /*!
+   * \brief Deletes the supplied archive files. Missing or locked files are skipped.
+   * \param app_id Target app.
+   * \param paths Archive paths to delete.
+   */
+  void pruneArchives(int app_id, const std::vector<std::filesystem::path>& paths);
+  /*!
+   * \brief Pins or unpins the version of a mod.
+   * \param app_id Target app.
+   * \param mod_id Target mod.
+   * \param pinned If true: pin to the current version, else remove the pin.
+   */
+  void setModPinned(int app_id, int mod_id, bool pinned);
+  /*!
+   * \brief Emits sendModRules with the current rules for the given mod.
+   * \param app_id Target app.
+   * \param mod_id Target mod.
+   */
+  void getModRulesFor(int app_id, int mod_id);
+  /*!
+   * \brief Replaces the complete rule list for one mod.
+   * \param app_id Target app.
+   * \param source_mod_id Mod whose rules are set.
+   * \param rules The new rule list.
+   */
+  void setModRulesFor(int app_id, int source_mod_id, std::vector<ModRule> rules);
+  /*!
+   * \brief Emits sendGroupData with all version-group data for the given app.
+   * \param app_id Target app.
+   */
+  void getGroupData(int app_id);
+  /*!
+   * \brief Sets the user-visible name of a group.
+   * \param app_id Target app.
+   * \param group Target group.
+   * \param name The new name.
+   */
+  void setGroupName(int app_id, int group, QString name);
+  /*!
+   * \brief Sets the notes of a group.
+   * \param app_id Target app.
+   * \param group Target group.
+   * \param notes The new notes.
+   */
+  void setGroupNotes(int app_id, int group, QString notes);
+  /*!
+   * \brief Dissolves a group by removing every mod from it.
+   * \param app_id Target app.
+   * \param group Target group.
+   */
+  void dissolveGroup(int app_id, int group);
+  /*!
+   * \brief Merges conflicting Witcher 3 scripts for the given deployer. Emits sendGameToolResult.
+   * \param app_id Target app.
+   * \param deployer Target deployer.
+   */
+  void mergeTw3Scripts(int app_id, int deployer);
+  // fork #59: configured vanilla Witcher 3 scripts root used as the 3-way merge base.
+  /*!
+   * \brief Sets the path to an unpacked vanilla Witcher 3 scripts root for the given app, used
+   * as the common base for the 3-way script merge. An empty path disables the 3-way base.
+   * \param app_id Target app.
+   * \param path Absolute path to the unpacked vanilla scripts root.
+   */
+  void setTw3VanillaScriptsRoot(int app_id, QString path);
+  /*!
+   * \brief Returns the configured vanilla Witcher 3 scripts root for the given app, or an empty
+   * string if unset.
+   * \param app_id Target app.
+   * \return The configured path.
+   */
+  QString getTw3VanillaScriptsRoot(int app_id);
+  /*!
+   * \brief Merges Witcher 3 input.xml fragments for the given deployer. Emits sendGameToolResult.
+   * \param app_id Target app.
+   * \param deployer Target deployer.
+   */
+  void mergeTw3Config(int app_id, int deployer);
+  /*!
+   * \brief Produces the Cyberpunk setup report for the given deployer. Emits sendGameToolResult.
+   * \param app_id Target app.
+   * \param deployer Target deployer.
+   */
+  void getCyberpunkSetupInfo(int app_id, int deployer);
+  /*!
+   * \brief Publishes REDmods and runs the compiler before committing the layout.
+   * \param app_id Target app.
+   * \param deployer Target deployer.
+   */
+  void deployRedMods(int app_id, int deployer);
+  /*!
+   * \brief Creates a deploy restore point (load-order snapshot) for the given app. // fork #54
+   * \param app_id Target app.
+   * \param name Name for the snapshot. May be empty.
+   */
+  void createRestorePoint(int app_id, QString name);
+  /*!
+   * \brief Emits sendRestorePoints with the metadata for every stored restore point. // fork #54
+   * \param app_id Target app.
+   */
+  void requestRestorePoints(int app_id);
+  /*!
+   * \brief fork #202: Computes plugin ESM/ESL flag info and emits it via sendPluginFlags.
+   * \param app_id Target app.
+   */
+  void requestPluginFlags(int app_id);
+  /*!
+   * \brief fork #212: Gathers LOOT dirty/clean info and emits it via sendPluginCleanInfo.
+   * \param app_id Target app.
+   */
+  void requestPluginCleanInfo(int app_id);
+  /*!
+   * \brief fork #49: Computes a dry-run deployment preview and emits it via sendDeploymentPlans.
+   * \param app_id Target app.
+   */
+  void requestDeploymentPreview(int app_id);
+  /*!
+   * \brief Re-applies the load orders of the restore point at index to every deployer. // fork #54
+   * \param app_id Target app.
+   * \param index Restore point index.
+   */
+  void restoreRestorePoint(int app_id, int index);
+  /*!
+   * \brief Deletes the restore point at the given index. // fork #54
+   * \param app_id Target app.
+   * \param index Restore point index.
+   */
+  void deleteRestorePoint(int app_id, int index);
+
+  /*!
+   * \brief Returns the restore point metadata directly (read; main-thread callers). // fork #54
+   * \param app_id Target app.
+   * \return The restore point metadata, or an empty vector if app_id is invalid.
+   */
+  std::vector<RestorePoint> getRestorePoints(int app_id);
 };
+
+Q_DECLARE_METATYPE(std::vector<RestorePoint>); // fork #54
+Q_DECLARE_METATYPE(std::vector<PluginDeployer::PluginFlagInfo>); // fork #202
+Q_DECLARE_METATYPE(std::vector<Deployer::DeploymentPlan>); // fork #49
+Q_DECLARE_METATYPE(std::vector<PluginCleanInfoView>); // fork #212

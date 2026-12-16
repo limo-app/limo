@@ -108,10 +108,14 @@ void CaseMatchingDeployer::adaptDirectoryFiles(const sfs::path& path,
       else if(sfs::is_directory(target))
         pu::moveFilesToDirectory(source, target);
       else if(match_file_name != file_name)
-        throw std::runtime_error(std::format("Could not rename file '{}' to '{}' "
-                                             "because the target already exists",
-                                             source.string(),
-                                             target.string()));
+        // The mod contains two files differing only by case; skip the case match for this one and
+        // keep deploying instead of aborting the whole deployment (limo-app/limo#141, #100).
+        log_(Log::LOG_WARNING,
+             std::format("Deployer '{}': skipping case match for '{}' because '{}' already exists "
+                         "(files differ only by case).",
+                         name_,
+                         source.string(),
+                         target.string()));
     }
     if(sfs::is_directory(source_path_ / std::to_string(mod_id) / path / match_file_name))
       directories.push_back(path / match_file_name);
@@ -138,7 +142,17 @@ void CaseMatchingDeployer::adaptLoadorderFiles(const std::vector<int>& loadorder
       (*progress_node)->child(0).advance();
   }
 
+  // Reconcile the canonical case across the full current set of source files instead of
+  // freezing it from whatever was deployed first. The currently deployed files reflect the
+  // case that is actually present on the target, so they are used to seed the canonical
+  // mapping. This ensures that a dependency installed after its dependent is reconciled
+  // with the existing files regardless of installation order.
   std::map<std::string, std::string> file_name_map;
+  for(const auto& [path, id] : loadDeployedFiles())
+  {
+    const std::string relative_path = path.string();
+    file_name_map[pu::toLowerCase(relative_path)] = relative_path;
+  }
   for(int mod_id : loadorder)
   {
     const sfs::path mod_path = source_path_ / std::to_string(mod_id);
@@ -167,10 +181,14 @@ void CaseMatchingDeployer::adaptLoadorderFiles(const std::vector<int>& loadorder
         else if(sfs::is_directory(target))
           pu::moveFilesToDirectory(source, target);
         else
-          throw std::runtime_error(std::format("Could not rename file '{}' to '{}' "
-                                               "because the target already exists",
-                                               source.string(),
-                                               target.string()));
+          // Two enabled mods provide files differing only by case; skip the case match for this one
+          // and keep deploying instead of aborting (limo-app/limo#141, #100).
+          log_(Log::LOG_WARNING,
+               std::format("Deployer '{}': skipping case match for '{}' because '{}' already exists "
+                           "(files differ only by case).",
+                           name_,
+                           source.string(),
+                           target.string()));
       }
       else
         file_name_map[lower_case_path] = relative_path;
@@ -178,4 +196,9 @@ void CaseMatchingDeployer::adaptLoadorderFiles(const std::vector<int>& loadorder
     if(progress_node)
       (*progress_node)->child(1).advance();
   }
+}
+
+bool CaseMatchingDeployer::supportsExpandableItems() const
+{
+  return true;
 }

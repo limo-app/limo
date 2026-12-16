@@ -45,7 +45,10 @@
         <string>This deployer's target directory is used by the fomod installer to check for file dependencies</string>
        </property>
        <property name="text">
-        <string>Fomod target:</string>
+        <string>&amp;Fomod target:</string>
+       </property>
+       <property name="buddy">
+        <cstring>fomod_deployer_box</cstring>
        </property>
       </widget>
      </item>
@@ -102,12 +105,18 @@
         <string>Mod name</string>
        </property>
        <property name="text">
-        <string>Name:</string>
+        <string>&amp;Name (required):</string>
+       </property>
+       <property name="buddy">
+        <cstring>name_text</cstring>
        </property>
       </widget>
      </item>
      <item row="0" column="1">
       <widget class="ValidatingLineEdit" name="name_text">
+       <property name="placeholderText">
+        <string>Name for this mod</string>
+       </property>
        <property name="clearButtonEnabled">
         <bool>false</bool>
        </property>
@@ -119,7 +128,10 @@
         <string>Mod version</string>
        </property>
        <property name="text">
-        <string>Version:</string>
+        <string>&amp;Version (optional):</string>
+       </property>
+       <property name="buddy">
+        <cstring>version_text</cstring>
        </property>
       </widget>
      </item>
@@ -136,29 +148,49 @@
     </layout>
    </item>
    <item row="7" column="0">
-    <widget class="QTreeWidget" name="content_tree">
-     <property name="toolTip">
-      <string>Mod contents</string>
-     </property>
-     <property name="headerHidden">
-      <bool>true</bool>
-     </property>
-     <column>
-      <property name="text">
-       <string notr="true">1</string>
-      </property>
-     </column>
-    </widget>
+    <layout class="QVBoxLayout" name="content_tree_layout">
+     <item>
+      <widget class="QLineEdit" name="content_filter">
+       <property name="toolTip">
+        <string>Filter archive contents by name (case-insensitive substring match). Issue #146 / NexusMods.App#3815.</string>
+       </property>
+       <property name="placeholderText">
+        <string>Filter contents...</string>
+       </property>
+       <property name="clearButtonEnabled">
+        <bool>true</bool>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QTreeWidget" name="content_tree">
+       <property name="toolTip">
+        <string>Mod contents</string>
+       </property>
+       <property name="headerHidden">
+        <bool>true</bool>
+       </property>
+       <column>
+        <property name="text">
+         <string notr="true">1</string>
+        </property>
+       </column>
+      </widget>
+     </item>
+    </layout>
    </item>
    <item row="6" column="0">
     <layout class="QGridLayout" name="gridLayout_4">
      <item row="0" column="0">
       <widget class="QLabel" name="label_6">
        <property name="toolTip">
-        <string>Removes the first n directories from every path</string>
+        <string>How many leading folder levels to strip from the mod's files so they install at the correct depth. Limo auto-detects this — only change it if the mod ends up in the wrong subfolder.</string>
        </property>
        <property name="text">
-        <string>Root level:</string>
+        <string>&amp;Root level:</string>
+       </property>
+       <property name="buddy">
+        <cstring>root_level_box</cstring>
        </property>
       </widget>
      </item>
@@ -217,7 +249,10 @@
         <string>Determines how mods are installed</string>
        </property>
        <property name="text">
-        <string>Installer:</string>
+        <string>&amp;Installer:</string>
+       </property>
+       <property name="buddy">
+        <cstring>installer_box</cstring>
        </property>
       </widget>
      </item>

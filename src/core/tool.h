@@ -26,8 +26,23 @@ public:
     /*! \brief Tool is to be run through proton by calling protontricks. */
     protontricks,
     /*! \brief Tool is a steam app. */
-    steam
+    steam,
+    /*!
+     * \brief Tool is to be run through Proton via umu-launcher (umu-run).
+     * \note Added after the original runtimes; kept last to preserve the
+     * integer values used for JSON (de)serialization of existing runtimes.
+     */
+    umu
   };
+
+  /*!
+   * \brief Checks whether umu-launcher (umu-run) is available on this system.
+   *
+   * The executable is searched for on PATH and in a few common install
+   * locations using std::filesystem. The result is cached after the first call.
+   * \return True if umu-run was found, else false.
+   */
+  static bool umuLauncherAvailable();
 
   /*! \brief Default constructor */
   Tool() = default;
@@ -67,6 +82,25 @@ public:
        const std::filesystem::path& icon_path,
        const std::filesystem::path& executable_path,
        const std::filesystem::path& prefix_path,
+       const std::filesystem::path& working_directory,
+       const std::map<std::string, std::string>& environment_variables,
+       const std::string& arguments);
+  /*!
+   * \brief Constructs a tool using the umu-launcher runtime.
+   * \param name Name of the tool.
+   * \param icon_path Path to the tool's icon.
+   * \param executable_path Path to the tool's executable.
+   * \param prefix_path Path to the Proton prefix used by umu-launcher.
+   * \param game_id Value passed to umu-launcher as GAMEID (use "0" if unknown).
+   * \param working_directory Working directory in which to run the command.
+   * \param environment_variables Maps environment variables to their values.
+   * \param arguments Arguments to be passed to the executable.
+   */
+  Tool(const std::string& name,
+       const std::filesystem::path& icon_path,
+       const std::filesystem::path& executable_path,
+       const std::filesystem::path& prefix_path,
+       const std::string& game_id,
        const std::filesystem::path& working_directory,
        const std::map<std::string, std::string>& environment_variables,
        const std::string& arguments);
@@ -175,11 +209,38 @@ public:
    */
   std::string getProtontricksArguments() const;
   /*!
+   * \brief Returns the GAMEID passed to umu-launcher.
+   * \return The GAMEID.
+   */
+  std::string getUmuGameId() const;
+  /*!
    * \brief Returns the overwrite command.
    * If this is not empty: Ignore all other settings and run this command directly.
    * \return The overwrite command.
    */
   std::string getCommandOverwrite() const;
+
+  /*!
+   * \brief Attempts to locate the Proton compatibility prefix for the given Steam app.
+   *
+   * Searches the well known Steam library roots (the default install at
+   * \c ~/.steam/steam and \c ~/.local/share/Steam, the flatpak install at
+   * \c ~/.var/app/com.valvesoftware.Steam/.local/share/Steam, plus any additional
+   * libraries listed in each root's \c steamapps/libraryfolders.vdf) for
+   * \c steamapps/compatdata/<appid>/pfx.
+   * \param steam_app_id ID of the steam app whose Proton prefix should be located.
+   * \return The path to the first existing prefix, or an empty path if none is found.
+   */
+  static std::filesystem::path detectProtonPrefix(int steam_app_id);
+  /*!
+   * \brief Returns the Windows user directory inside the Proton prefix of the given Steam app.
+   *
+   * This is the directory under which the Windows user folders (Documents, AppData, ...)
+   * holding per-game config and save files live, i.e. \c <pfx>/drive_c/users/steamuser.
+   * \param steam_app_id ID of the steam app whose Proton prefix should be located.
+   * \return The path to the steamuser directory, or an empty path if the prefix is not found.
+   */
+  static std::filesystem::path protonUserDir(int steam_app_id);
 
 private:
   /*! \brief Name of the tool. */
@@ -189,24 +250,40 @@ private:
   /*! \brief Path to the executable of the tool. */
   std::filesystem::path executable_path_;
   /*! \brief Runtime used to run the tool. */
-  Runtime runtime_;
+  Runtime runtime_ = native;
   /*! \brief If runtime is proton or steam: Whether to use the flatpak version. */
-  bool use_flatpak_runtime_;
+  bool use_flatpak_runtime_ = false;
   /*! \brief If runtime is wine: Path to the wine prefix. */
   std::filesystem::path prefix_path_;
   /*!
    *  \brief If runtime is proton: ID of the steam app containing the proton prefix.
    *  If runtime is Steam: ID of the steam app to run.
    */
-  int steam_app_id_;
+  int steam_app_id_ = -1;
   /*! \brief Working directory in which to run the command. */
   std::filesystem::path working_directory_;
   /*! \brief Maps environment variables to their values. */
   std::map<std::string, std::string> environment_variables_;
-  /*! \brief Arguments to be passed to the executable. */
+  /*!
+   * \brief Arguments to be passed to the executable.
+   * \warning SECURITY: This string is appended to the generated command verbatim and is
+   * interpreted by the shell (it is not escaped, since it may hold several individually
+   * tokenized arguments). It must only ever contain trusted, user-authored content. Never
+   * populate it from mod-, network-, or otherwise untrusted-derived data, and warn the user
+   * when importing tool configurations from untrusted sources.
+   */
   std::string arguments_;
-  /*! \brief Arguments to be passed to protontricks. */
+  /*!
+   * \brief Arguments to be passed to protontricks.
+   * \warning SECURITY: This string is appended to the generated command verbatim and is
+   * interpreted by the shell (it is not escaped, since it may hold several individually
+   * tokenized arguments). It must only ever contain trusted, user-authored content. Never
+   * populate it from mod-, network-, or otherwise untrusted-derived data, and warn the user
+   * when importing tool configurations from untrusted sources.
+   */
   std::string protontricks_arguments_;
+  /*! \brief If runtime is umu: Value passed to umu-launcher as GAMEID. */
+  std::string umu_game_id_ = "0";
   /*! \brief If not empty: Ignore all other settings and run this command directly. */
   std::string command_overwrite_ = "";
 
@@ -219,10 +296,4 @@ private:
   void appendEnvironmentVariables(std::string& command,
                                   const std::map<std::string, std::string>& environment_variables,
                                   bool is_flatpak) const;
-  /*!
-   * \brief Encloses the given string in quotes, if it is not already enclosed.
-   * \param string String to be enclosed.
-   * \return The enclosed string.
-   */
-  std::string encloseInQuotes(const std::string& string) const;
 };

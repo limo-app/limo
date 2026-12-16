@@ -70,5 +70,5 @@ private:
   /*! \brief For every conflict: File, winner name and winner id */
   std::vector<ConflictInfo> conflicts_;
   /*! \brief Id of the mod for which the conflicts are displayed. */
-  int base_id_;
+  int base_id_ = -1;
 };

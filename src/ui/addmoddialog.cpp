@@ -58,6 +58,12 @@ AddModDialog::AddModDialog(ModListModel* mod_list_model,
     box->setLayout(layout);
     grid->addWidget(box, i / 2, i % 2);
   }
+  // no_extract is a standalone toggle (not part of an exclusive group): deploy the archive
+  // file itself instead of its contents (e.g. Farming Simulator / Factorio .zip mods).
+  no_extract_check_ = new QCheckBox(Installer::OPTION_NAMES.at(Installer::no_extract).c_str());
+  no_extract_check_->setToolTip(Installer::OPTION_DESCRIPTIONS.at(Installer::no_extract).c_str());
+  grid->addWidget(
+    no_extract_check_, static_cast<int>(Installer::OPTION_GROUPS.size() + 1) / 2, 0, 1, 2);
   auto group_validator = [groups = &groups_](QString s) { return groups->contains(s); };
   ui->group_field->setCustomValidator(group_validator);
   ui->group_field->setValidationMode(ValidatingLineEdit::VALID_CUSTOM);
@@ -66,6 +72,12 @@ AddModDialog::AddModDialog(ModListModel* mod_list_model,
 AddModDialog::~AddModDialog()
 {
   delete ui;
+}
+
+void AddModDialog::setDefaultInstallFlags(int flags)
+{
+  if(no_extract_check_)
+    no_extract_check_->setChecked((flags & Installer::no_extract) != 0);
 }
 
 void AddModDialog::updateOkButton()
@@ -99,9 +111,14 @@ void AddModDialog::showError(const std::runtime_error& error)
 
 int AddModDialog::detectRootLevel(int deployer) const
 {
+  if(deployer < 0 || deployer >= static_cast<int>(case_invariant_deployers_.size()) ||
+     deployer >= deployer_paths_.size())
+    return 0;
   bool is_case_invariant = case_invariant_deployers_[deployer];
   sfs::path deployer_path = deployer_paths_[deployer].toStdString();
   auto cur_item = ui->content_tree->invisibleRootItem();
+  if(!cur_item)
+    return 0;
   if(cur_item->childCount() != 1)
     return 0;
 
@@ -173,8 +190,11 @@ bool AddModDialog::setupDialog(const QStringList& deployers,
                                const std::vector<bool>& case_invariant_deployers,
                                const QString& app_version,
                                const ImportModInfo& info,
-                               const std::vector<RootLevelCondition>& root_level_conditions)
+                               const std::vector<RootLevelCondition>& root_level_conditions,
+                               const std::vector<archive_normalizer::Anchor>& archive_anchors)
 {
+  archive_anchors_ = archive_anchors; // fork #240
+  mod_file_paths_.clear();
   groups_.clear();
   const auto& mod_infos = mod_list_model_->getModInfo();
   for(const auto& mod_info : mod_infos)
@@ -186,6 +206,9 @@ bool AddModDialog::setupDialog(const QStringList& deployers,
   }
 
   import_mod_info_ = info;
+  // Reset filter state for the new archive (issue #146 / NexusMods.App#3815).
+  ui->content_filter->clear();
+  pre_filter_expansion_.clear();
   ui->content_tree->clear();
   ui->root_level_box->setValue(0);
   ui->name_text->setFocus();
@@ -227,6 +250,16 @@ bool AddModDialog::setupDialog(const QStringList& deployers,
   {
     ui->name_text->setText(mod_infos[mod_index].mod.name.c_str());
     ui->version_text->setText(mod_infos[mod_index].mod.version.c_str());
+  }
+  else if(!info.remote_file_version.empty())
+  {
+    // The version segment of a Nexus filename is often truncated (e.g. SkyUI -> "5", FNV MCM ->
+    // "1"); prefer the authoritative file version reported by the Nexus API when available.
+    ui->version_text->setText(info.remote_file_version.c_str());
+    if(std::regex_search(name_str, match, name_regex))
+      ui->name_text->setText(match.prefix().str().c_str());
+    else
+      ui->name_text->setText(name_str.c_str());
   }
   else if(std::regex_search(name_str, match, name_regex))
   {
@@ -351,8 +384,12 @@ bool AddModDialog::setupDialog(const QStringList& deployers,
     auto mod_file_paths = Installer::getArchiveFileNames(info.current_path);
     directory_tree_depth_ = 0;
     for(const auto& [path, is_directory] : mod_file_paths)
+    {
       directory_tree_depth_ =
         std::max(addTreeNode(ui->content_tree, path, is_directory), directory_tree_depth_);
+      if(!is_directory) // fork #240: keep the file list to compute the install prefix on accept
+        mod_file_paths_.push_back(path.string());
+    }
     ui->root_level_box->setMaximum(std::max(directory_tree_depth_ - 1, 0));
     ui->root_level_box->setValue(std::min(std::max(0, root_level), directory_tree_depth_ - 1));
   }
@@ -380,7 +417,7 @@ bool AddModDialog::setupDialog(const QStringList& deployers,
   ui->fomod_deployer_box->clear();
   for(int i = 0; i < deployers.size(); i++)
   {
-    const bool is_target = selected_deployers.contains(i) | (i == cur_deployer);
+    const bool is_target = selected_deployers.contains(i) || (i == cur_deployer);
     if(!autonomous_deployers[i])
     {
       ui->fomod_deployer_box->addItem(deployers[i]);
@@ -481,6 +518,8 @@ void AddModDialog::on_buttonBox_accepted()
   int options = 0;
   for(const auto group : static_cast<const QList<QButtonGroup*>>(option_groups_))
     options |= group->checkedId();
+  if(no_extract_check_ && no_extract_check_->isChecked())
+    options |= Installer::no_extract;
   const bool replace_mod = ui->group_combo_box->currentIndex() == REPLACE_MOD_INDEX;
   int group = -1;
   const QString group_name = ui->group_field->text();
@@ -511,6 +550,10 @@ void AddModDialog::on_buttonBox_accepted()
   import_mod_info_.target_group_id = group;
   import_mod_info_.installer_flags = options;
   import_mod_info_.root_level = ui->root_level_box->value();
+  // fork #240: re-root inconsistently-packed archives (e.g. a bare Assetto Corsa car) by
+  // prepending the preset-declared prefix when a marker file is not already under it.
+  import_mod_info_.install_prefix = archive_normalizer::contentPrefix(
+    mod_file_paths_, import_mod_info_.root_level, archive_anchors_, import_mod_info_.name);
   import_mod_info_.files = {};
   import_mod_info_.replace_mod = replace_mod;
   if(Installer::INSTALLER_TYPES[ui->installer_box->currentIndex()] == Installer::FOMODINSTALLER)
@@ -531,7 +574,9 @@ void AddModDialog::on_buttonBox_accepted()
       app_version_,
       import_mod_info_,
       import_mod_info_.app_id,
-      case_invariant);
+      case_invariant,
+      import_mod_info_.current_path /* choices_path: sidecar lives alongside the mod staging dir
+                                       (fork #135 / limo-app/limo#256) */);
     if(!fomod_dialog_->hasSteps())
     {
       import_mod_info_.files = fomod_dialog_->getResult();
@@ -613,4 +658,77 @@ void AddModDialog::onFomodDialogComplete(int app_id, ImportModInfo info)
 void AddModDialog::onFomodDialogAborted()
 {
   emit addModAborted(import_mod_info_.current_path.c_str());
+}
+
+void AddModDialog::saveExpansionState(QTreeWidgetItem* item)
+{
+  for(int i = 0; i < item->childCount(); i++)
+  {
+    auto child = item->child(i);
+    pre_filter_expansion_[child] = child->isExpanded();
+    saveExpansionState(child);
+  }
+}
+
+void AddModDialog::restoreExpansionState(QTreeWidgetItem* item)
+{
+  for(int i = 0; i < item->childCount(); i++)
+  {
+    auto child = item->child(i);
+    child->setHidden(false);
+    if(pre_filter_expansion_.contains(child))
+      child->setExpanded(pre_filter_expansion_[child]);
+    restoreExpansionState(child);
+  }
+}
+
+bool AddModDialog::filterTreeItem(QTreeWidgetItem* item, const QString& filter)
+{
+  // A node matches if its own text contains the filter string.
+  bool self_matches = item->text(0).toLower().contains(filter);
+  // Recurse into children; collect whether any descendant matches.
+  bool any_child_matches = false;
+  for(int i = 0; i < item->childCount(); i++)
+    any_child_matches |= filterTreeItem(item->child(i), filter);
+
+  bool visible = self_matches || any_child_matches;
+  item->setHidden(!visible);
+  // Expand ancestors that are kept visible solely because a child matched.
+  if(any_child_matches)
+    item->setExpanded(true);
+  return visible;
+}
+
+/*!
+ * \brief Filters the content tree as the user types (issue #146 / NexusMods.App#3815).
+ *
+ * With a non-empty filter: snapshot expansion state on first keystroke (when
+ * pre_filter_expansion_ is still empty), then hide every item that neither
+ * matches the filter itself nor has a matching descendant. Ancestors of
+ * matches are kept visible and expanded so the user can see context.
+ *
+ * When the filter is cleared: restore visibility and the original expansion
+ * state from pre_filter_expansion_ and discard the snapshot.
+ *
+ * Neither selection nor the computed root level are touched — only
+ * setHidden()/setExpanded() are called on QTreeWidgetItems.
+ */
+void AddModDialog::on_content_filter_textChanged(const QString& text)
+{
+  auto* root = ui->content_tree->invisibleRootItem();
+  if(text.isEmpty())
+  {
+    // Restore full tree with pre-filter expansion state.
+    restoreExpansionState(root);
+    pre_filter_expansion_.clear();
+    return;
+  }
+
+  // Snapshot expansion state once, the first time a non-empty filter is applied.
+  if(pre_filter_expansion_.isEmpty())
+    saveExpansionState(root);
+
+  const QString lower_filter = text.toLower();
+  for(int i = 0; i < root->childCount(); i++)
+    filterTreeItem(root->child(i), lower_filter);
 }

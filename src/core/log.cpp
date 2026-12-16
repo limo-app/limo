@@ -1,9 +1,47 @@
 #include "log.h"
 #include <chrono>
+#include <ctime>
+#include <deque>
 #include <fstream>
 #include <iomanip>
+#include <mutex>
 
 namespace sfs = std::filesystem;
+
+namespace
+{
+/*! \brief Ring buffer holding the most recently logged messages. */
+std::deque<Log::LogEntry> log_buffer;
+/*! \brief Guards access to log_buffer from multiple threads. */
+std::mutex log_buffer_mutex;
+
+/*! \brief Appends a formatted message to the in-memory ring buffer. */
+void recordLogEntry(const std::string& message, Log::LogLevel log_level)
+{
+  std::lock_guard<std::mutex> lock(log_buffer_mutex);
+  log_buffer.push_back({ log_level, message, std::chrono::system_clock::now() });
+  while(log_buffer.size() > Log::max_log_buffer_size)
+    log_buffer.pop_front();
+}
+
+using Printer = std::function<void(std::string, Log::LogLevel)>;
+std::mutex printer_mutex;
+std::vector<Printer> printers;
+
+Printer getPrinter(int target)
+{
+  std::lock_guard lock(printer_mutex);
+  return target >= 0 && static_cast<std::size_t>(target) < printers.size()
+           ? printers[target] : Printer{};
+}
+
+/*! \brief Guards access to the persistent log file stream. */
+std::mutex log_file_mutex;
+/*! \brief Persistent output stream kept open for the lifetime of the log file. */
+std::ofstream log_file_stream;
+/*! \brief Path the persistent stream is currently open for. */
+std::filesystem::path open_log_file_path;
+}
 
 inline constexpr std::string default_log_file_name = "limo_log";
 inline constexpr std::string default_log_file_extension = ".txt";
@@ -12,8 +50,10 @@ std::string getTimestamp(Log::LogLevel log_level)
 {
   const auto now = std::chrono::system_clock::now();
   auto cur_time = std::chrono::system_clock::to_time_t(now);
+  std::tm tm_buf{};
+  localtime_r(&cur_time, &tm_buf);
   std::stringstream ss;
-  ss << std::put_time(std::localtime(&cur_time), "%F %T");
+  ss << std::put_time(&tm_buf, "%F %T");
   if(log_level == Log::LOG_DEBUG)
     ss << "."
        << std::chrono::time_point_cast<std::chrono::milliseconds>(now).time_since_epoch().count() %
@@ -23,24 +63,38 @@ std::string getTimestamp(Log::LogLevel log_level)
 
 void writeLog(const std::string& message, Log::LogLevel log_level, int target_printer = 0)
 {
-  if(Log::log_level >= log_level && Log::log_printers.size() > target_printer)
-    Log::log_printers[target_printer](message, log_level);
+  // Additively record every message into the in-memory ring buffer for the
+  // in-app log viewer, regardless of the active log level or printers.
+  recordLogEntry(message, log_level);
+
+  if(Log::log_level >= log_level)
+    if(const auto printer = getPrinter(target_printer))
+      printer(message, log_level);
 
   if(Log::log_file_path.empty())
     return;
 
   try
   {
-    std::ofstream fstream(Log::log_file_path, std::ios::app);
-    if(!fstream.is_open())
+    std::lock_guard<std::mutex> lock(log_file_mutex);
+    // Open (or reopen) the persistent stream only when the target path changes
+    // or the stream is not currently usable, avoiding a per-message open/close.
+    if(!log_file_stream.is_open() || open_log_file_path != Log::log_file_path)
+    {
+      log_file_stream.close();
+      log_file_stream.clear();
+      log_file_stream.open(Log::log_file_path, std::ios::app);
+      open_log_file_path = Log::log_file_path;
+    }
+    if(!log_file_stream.is_open())
       return;
-    fstream << message << "\n";
-    fstream.flush();
+    log_file_stream << message << "\n";
+    log_file_stream.flush();
   }
   catch(...)
   {
-    if(Log::log_printers.size() > target_printer)
-      Log::log_printers[target_printer]("Failed to write to log file!", Log::LOG_DEBUG);
+    if(const auto printer = getPrinter(target_printer))
+      printer("Failed to write to log file!", Log::LOG_DEBUG);
   }
 }
 
@@ -56,6 +110,39 @@ std::string getLogFileName(int log_num)
 
 namespace Log
 {
+void addPrinter(Printer printer)
+{
+  std::lock_guard lock(printer_mutex);
+  printers.push_back(std::move(printer));
+}
+
+void clearPrinters()
+{
+  std::lock_guard lock(printer_mutex);
+  printers.clear();
+}
+
+std::vector<LogEntry> getRecentLogs(LogLevel min_level)
+{
+  std::lock_guard<std::mutex> lock(log_buffer_mutex);
+  std::vector<LogEntry> result;
+  result.reserve(log_buffer.size());
+  for(const auto& entry : log_buffer)
+  {
+    // Lower enum value == higher importance, so "at least as important as
+    // min_level" means entry.level <= min_level.
+    if(entry.level <= min_level)
+      result.push_back(entry);
+  }
+  return result;
+}
+
+void clearLogBuffer()
+{
+  std::lock_guard<std::mutex> lock(log_buffer_mutex);
+  log_buffer.clear();
+}
+
 void error(const std::string& message, int target_printer)
 {
   writeLog(getTimestamp(Log::LOG_ERROR) + " [Error]: " + message, LOG_ERROR, target_printer);
@@ -103,6 +190,15 @@ void init(sfs::path log_dir_path)
     return;
 
   debug("Initializing config path to: " + log_dir_path.string());
+
+  // Close any previously held log file stream so rotation below operates on the
+  // file and the next write reopens the freshly rotated log file.
+  {
+    std::lock_guard<std::mutex> lock(log_file_mutex);
+    log_file_stream.close();
+    log_file_stream.clear();
+    open_log_file_path.clear();
+  }
 
   try
   {

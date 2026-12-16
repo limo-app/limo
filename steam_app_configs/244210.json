@@ -1,0 +1,119 @@
+{
+  "name": "Assetto Corsa",
+  "deployers":
+  [
+    {
+      "type": "Case Matching Deployer",
+      "name": "Content",
+      "target_dir": "$STEAM_INSTALL_PATH$",
+      "deploy_mode": "hard link"
+    }
+  ],
+  "auto_tags":
+  [
+    {
+      "name": "Car",
+      "expression": "0",
+      "conditions":
+      [
+        {
+          "condition_type": "file_name",
+          "invert": false,
+          "search_string": "ui_car.json",
+          "use_regex": false
+        }
+      ]
+    },
+    {
+      "name": "Track",
+      "expression": "0",
+      "conditions":
+      [
+        {
+          "condition_type": "file_name",
+          "invert": false,
+          "search_string": "ui_track.json",
+          "use_regex": false
+        }
+      ]
+    },
+    {
+      "name": "App",
+      "expression": "0or1",
+      "conditions":
+      [
+        {
+          "condition_type": "path",
+          "invert": false,
+          "search_string": "apps/python/",
+          "use_regex": false
+        },
+        {
+          "condition_type": "path",
+          "invert": false,
+          "search_string": "apps/lua/",
+          "use_regex": false
+        }
+      ]
+    },
+    {
+      "name": "CSP/Extension",
+      "expression": "0or1",
+      "conditions":
+      [
+        {
+          "condition_type": "file_name",
+          "invert": false,
+          "search_string": "dwrite.dll",
+          "use_regex": false
+        },
+        {
+          "condition_type": "path",
+          "invert": false,
+          "search_string": "extension/",
+          "use_regex": false
+        }
+      ]
+    }
+  ],
+  "root_level_conditions":
+  [
+    {
+      "matcher_type": "regex",
+      "target_type": "directory",
+      "case_invariant": true,
+      "stop_on_branch": false,
+      "expression": "content",
+      "level_offset": 0
+    },
+    {
+      "matcher_type": "regex",
+      "target_type": "directory",
+      "case_invariant": true,
+      "stop_on_branch": false,
+      "expression": "apps",
+      "level_offset": 0
+    },
+    {
+      "matcher_type": "regex",
+      "target_type": "directory",
+      "case_invariant": true,
+      "stop_on_branch": false,
+      "expression": "extension",
+      "level_offset": 0
+    },
+    {
+      "matcher_type": "regex",
+      "target_type": "directory",
+      "case_invariant": true,
+      "stop_on_branch": false,
+      "expression": "system",
+      "level_offset": 0
+    }
+  ],
+  "archive_root_anchors":
+  [
+    { "marker": "ui_car.json", "prefix": "content/cars" },
+    { "marker": "ui_track.json", "prefix": "content/tracks" }
+  ]
+}

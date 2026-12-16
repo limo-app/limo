@@ -32,6 +32,12 @@ struct ModInfo
   std::vector<std::string> manual_tags;
   /*! \brief Contains the names of all auto tags added to this mod. */
   std::vector<std::string> auto_tags;
+  /*! \brief fork #199: user-assigned highlight colour as a #rrggbb hex string. Empty = none. */
+  std::string color;
+  /*! \brief fork #198: user-assigned free-text category. Empty = none. */
+  std::string category;
+  /*! \brief If true: Update notifications for this mod are ignored. */
+  bool is_update_ignored = false;
 
   /*!
    * \brief Constructor. Simply initializes members.

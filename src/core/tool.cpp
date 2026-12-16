@@ -1,8 +1,37 @@
 #include "tool.h"
+#include <cctype>
+#include <cstdlib>
 #include <format>
+#include <fstream>
 #include <ranges>
+#include <string_view>
+#include <system_error>
+#include <string>
+#include <vector>
 
 namespace sfs = std::filesystem;
+
+/*!
+ * \brief POSIX single-quote escapes \p s so it is safe to embed in a shell
+ *        command constructed for popen(3).  Every single-quote in the input is
+ *        replaced with the sequence '\'' (end quote, literal single-quote,
+ *        reopen quote) and the whole string is wrapped in single quotes.
+ *        Single-quoting prevents the shell from expanding $, backticks, \, and
+ *        double-quotes inside the value.
+ */
+static std::string shellEscape(const std::string& s)
+{
+  std::string out = "'";
+  for(char c : s)
+  {
+    if(c == '\'')
+      out += "'\\''";
+    else
+      out += c;
+  }
+  out += "'";
+  return out;
+}
 
 
 Tool::Tool(const std::string& name, const sfs::path& icon_path, const std::string& command) :
@@ -29,6 +58,19 @@ Tool::Tool(const std::string& name,
            const std::string& arguments) :
   name_(name), icon_path_(icon_path), executable_path_(executable_path), runtime_(wine),
   prefix_path_(prefix_path), working_directory_(working_directory),
+  environment_variables_(environment_variables), arguments_(arguments)
+{}
+
+Tool::Tool(const std::string& name,
+           const sfs::path& icon_path,
+           const sfs::path& executable_path,
+           const sfs::path& prefix_path,
+           const std::string& game_id,
+           const sfs::path& working_directory,
+           const std::map<std::string, std::string>& environment_variables,
+           const std::string& arguments) :
+  name_(name), icon_path_(icon_path), executable_path_(executable_path), runtime_(umu),
+  prefix_path_(prefix_path), umu_game_id_(game_id), working_directory_(working_directory),
   environment_variables_(environment_variables), arguments_(arguments)
 {}
 
@@ -80,8 +122,82 @@ Tool::Tool(const Json::Value& json_object)
     }
     arguments_ = json_object["arguments"].asString();
     protontricks_arguments_ = json_object["protontricks_arguments"].asString();
+    if(json_object.isMember("umu_game_id"))
+      umu_game_id_ = json_object["umu_game_id"].asString();
     command_overwrite_ = json_object["command"].asString();
   }
+}
+
+sfs::path Tool::detectProtonPrefix(int steam_app_id)
+{
+  const char* home_env = std::getenv("HOME");
+  if(home_env == nullptr || *home_env == '\0')
+    return {};
+  const sfs::path home(home_env);
+
+  // Well known Steam library roots (a "root" is a directory containing a steamapps/ subdir).
+  std::vector<sfs::path> library_roots{
+    home / ".steam" / "steam",
+    home / ".local" / "share" / "Steam",
+    home / ".var" / "app" / "com.valvesoftware.Steam" / ".local" / "share" / "Steam"
+  };
+
+  // Cheaply parse each root's libraryfolders.vdf for additional library paths.
+  // The relevant lines look like:   "path"   "/some/library"
+  const std::size_t base_root_count = library_roots.size();
+  for(std::size_t i = 0; i < base_root_count; i++)
+  {
+    const sfs::path vdf_path = library_roots[i] / "steamapps" / "libraryfolders.vdf";
+    std::error_code ec;
+    if(!sfs::exists(vdf_path, ec))
+      continue;
+    std::ifstream vdf(vdf_path);
+    if(!vdf)
+      continue;
+    std::string line;
+    while(std::getline(vdf, line))
+    {
+      const auto key_start = line.find("\"path\"");
+      if(key_start == std::string::npos)
+        continue;
+      const auto value_open = line.find('"', key_start + 6);
+      if(value_open == std::string::npos)
+        continue;
+      const auto value_close = line.find('"', value_open + 1);
+      if(value_close == std::string::npos)
+        continue;
+      std::string value = line.substr(value_open + 1, value_close - value_open - 1);
+      // VDF escapes backslashes; convert "\\" to "\".
+      std::string unescaped;
+      for(std::size_t c = 0; c < value.size(); c++)
+      {
+        if(value[c] == '\\' && c + 1 < value.size())
+          c++;
+        unescaped += value[c];
+      }
+      if(!unescaped.empty())
+        library_roots.emplace_back(unescaped);
+    }
+  }
+
+  for(const auto& root : library_roots)
+  {
+    const sfs::path pfx =
+      root / "steamapps" / "compatdata" / std::to_string(steam_app_id) / "pfx";
+    std::error_code ec;
+    if(sfs::exists(pfx, ec))
+      return pfx;
+  }
+
+  return {};
+}
+
+sfs::path Tool::protonUserDir(int steam_app_id)
+{
+  const sfs::path pfx = detectProtonPrefix(steam_app_id);
+  if(pfx.empty())
+    return {};
+  return pfx / "drive_c" / "users" / "steamuser";
 }
 
 std::string Tool::getCommand(bool is_flatpak) const
@@ -106,19 +222,28 @@ std::string Tool::getCommand(bool is_flatpak) const
   if(!working_directory_.empty())
   {
     if(is_flatpak)
-      command += "--directory=" + encloseInQuotes(working_directory_.string());
+      command += "--directory=" + shellEscape(working_directory_.string());
     else
-      command += "cd " + encloseInQuotes(working_directory_.string()) + ";";
+      command += "cd " + shellEscape(working_directory_.string()) + ";";
   }
 
   appendEnvironmentVariables(command, environment_variables_, is_flatpak);
   if(runtime_ == wine && !prefix_path_.empty())
     appendEnvironmentVariables(command, { { "WINEPREFIX", prefix_path_.string() } }, is_flatpak);
+  if(runtime_ == umu)
+  {
+    if(!prefix_path_.empty())
+      appendEnvironmentVariables(command, { { "WINEPREFIX", prefix_path_.string() } }, is_flatpak);
+    appendEnvironmentVariables(
+      command, { { "GAMEID", umu_game_id_.empty() ? "0" : umu_game_id_ } }, is_flatpak);
+  }
 
   if(!command.empty() && runtime_ != native)
     command += " ";
   if(runtime_ == wine)
     command += "wine";
+  else if(runtime_ == umu)
+    command += "umu-run";
   else if(runtime_ == protontricks)
   {
     if(use_flatpak_runtime_)
@@ -127,14 +252,24 @@ std::string Tool::getCommand(bool is_flatpak) const
       command += "protontricks-launch ";
     command += "--appid " + std::to_string(steam_app_id_);
     if(!protontricks_arguments_.empty())
+      // SECURITY: protontricks_arguments_ is appended verbatim and is interpreted by the
+      // shell. It is deliberately not passed through shellEscape() because it may contain
+      // multiple, individually-tokenized flags/arguments. It must therefore only ever hold
+      // trusted, user-authored content and must never be populated from mod- or
+      // network-derived data, or from tool configs imported from untrusted sources.
       command += " " + protontricks_arguments_;
   }
 
   if(!command.empty())
     command += " ";
-  command += encloseInQuotes(executable_path_);
+  command += shellEscape(executable_path_.string());
 
   if(!arguments_.empty())
+    // SECURITY: arguments_ is appended verbatim and is interpreted by the shell. It is
+    // deliberately not passed through shellEscape() because it may contain multiple,
+    // individually-tokenized flags/arguments. It must therefore only ever hold trusted,
+    // user-authored content and must never be populated from mod- or network-derived data,
+    // or from tool configs imported from untrusted sources.
     command += " " + arguments_;
 
   return command;
@@ -159,6 +294,7 @@ Json::Value Tool::toJson() const
   }
   json_object["arguments"] = arguments_;
   json_object["protontricks_arguments"] = protontricks_arguments_;
+  json_object["umu_game_id"] = umu_game_id_;
   json_object["command"] = command_overwrite_;
   return json_object;
 }
@@ -218,9 +354,61 @@ std::string Tool::getProtontricksArguments() const
   return protontricks_arguments_;
 }
 
+std::string Tool::getUmuGameId() const
+{
+  return umu_game_id_;
+}
+
 std::string Tool::getCommandOverwrite() const
 {
   return command_overwrite_;
+}
+
+bool Tool::umuLauncherAvailable()
+{
+  // Cache the result: detection only needs to happen once per process.
+  static const bool available = []
+  {
+    const std::string executable = "umu-run";
+
+    // Search every directory listed on PATH.
+    if(const char* const path_env = std::getenv("PATH"); path_env != nullptr)
+    {
+      std::string_view paths(path_env);
+      while(!paths.empty())
+      {
+        const auto separator = paths.find(':');
+        const std::string_view entry =
+          separator == std::string_view::npos ? paths : paths.substr(0, separator);
+        if(!entry.empty())
+        {
+          std::error_code ec;
+          const sfs::path candidate = sfs::path(entry) / executable;
+          if(sfs::exists(candidate, ec) && !ec)
+            return true;
+        }
+        if(separator == std::string_view::npos)
+          break;
+        paths.remove_prefix(separator + 1);
+      }
+    }
+
+    // Fall back to a few common install locations.
+    const sfs::path common_locations[] = {
+      "/usr/bin/umu-run",
+      "/usr/local/bin/umu-run",
+      "/app/bin/umu-run",
+    };
+    for(const auto& candidate : common_locations)
+    {
+      std::error_code ec;
+      if(sfs::exists(candidate, ec) && !ec)
+        return true;
+    }
+
+    return false;
+  }();
+  return available;
 }
 
 void Tool::appendEnvironmentVariables(
@@ -230,18 +418,28 @@ void Tool::appendEnvironmentVariables(
 {
   for(const auto& [variable, value] : environment_variables)
   {
+    // Only allow variable names matching ^[A-Za-z_][A-Za-z0-9_]*$ so the name,
+    // which is interpolated into the shell command unescaped, cannot inject
+    // additional shell syntax. Skip non-conforming names.
+    if(variable.empty() ||
+       (!std::isalpha(static_cast<unsigned char>(variable[0])) && variable[0] != '_'))
+      continue;
+    bool valid_name = true;
+    for(char c : variable)
+    {
+      if(!std::isalnum(static_cast<unsigned char>(c)) && c != '_')
+      {
+        valid_name = false;
+        break;
+      }
+    }
+    if(!valid_name)
+      continue;
     if(!command.empty())
       command += " ";
     if(is_flatpak)
       command += "--env=";
-    command += variable + "=" + encloseInQuotes(value);
+    command += variable + "=" + shellEscape(value);
   }
 }
 
-std::string Tool::encloseInQuotes(const std::string& string) const
-{
-  if(string.starts_with('"') && string.ends_with('"'))
-    return string;
-
-  return '"' + string + '"';
-}

@@ -5,9 +5,14 @@
 #include <fstream>
 #include <iostream>
 #include <json/json.h>
+#include <cctype>
+#include <cstdint>
 #include <numeric>
 #include <ranges>
 #include <regex>
+#include <set>
+#include <string>
+#include <vector>
 
 namespace sfs = std::filesystem;
 namespace str = std::ranges;
@@ -45,28 +50,31 @@ std::map<int, unsigned long> PluginDeployer::deploy(const std::vector<int>& load
   return {};
 }
 
-void PluginDeployer::changeLoadorder(int from_index, int to_index)
+void PluginDeployer::movePlugin(int from, int to)
 {
-  if(to_index == from_index)
+  if(from == to || from < 0 || to < 0 || from >= plugins_.size() || to >= plugins_.size())
     return;
-  if(to_index < 0 || to_index >= plugins_.size())
+  const auto move = [from, to](auto& entries) {
+    auto first = entries.begin() + std::min(from, to);
+    auto last = entries.begin() + std::max(from, to) + 1;
+    std::rotate(first, from < to ? first + 1 : last - 1, last);
+  };
+  move(plugins_);
+  if(tags_.size() == plugins_.size())
+    move(tags_);
+  writePluginTags();
+  writePlugins();
+}
+
+void PluginDeployer::swapChild(int from_index, int to_index)
+{
+  if(to_index == from_index || from_index < 0 || from_index >= plugins_.size() ||
+     to_index < 0 || to_index >= plugins_.size())
     return;
-  if(to_index < from_index)
-    std::rotate(plugins_.begin() + to_index,
-                plugins_.begin() + from_index,
-                plugins_.begin() + from_index + 1);
-  else
-    std::rotate(plugins_.begin() + from_index,
-                plugins_.begin() + from_index + 1,
-                plugins_.begin() + to_index + 1);
+  iter_swap(plugins_.begin() + to_index, plugins_.begin() + from_index);
   if(tags_.size() == plugins_.size())
   {
-    if(to_index < from_index)
-      std::rotate(
-        tags_.begin() + to_index, tags_.begin() + from_index, tags_.begin() + from_index + 1);
-    else
-      std::rotate(
-        tags_.begin() + from_index, tags_.begin() + from_index + 1, tags_.begin() + to_index + 1);
+    iter_swap(tags_.begin() + to_index, tags_.begin() + from_index);
   }
   writePluginTags();
   writePlugins();
@@ -104,7 +112,7 @@ void PluginDeployer::addProfile(int source)
     saveSettings();
     return;
   }
-  if(source >= 0 && source <= num_profiles_ && num_profiles_ > 1 && source != current_profile_)
+  if(source >= 0 && source < num_profiles_ && source != current_profile_)
   {
     sfs::copy(dest_path_ / (hideFile(plugin_file_name_) + EXTENSION + std::to_string(source)),
               dest_path_ /
@@ -122,14 +130,42 @@ void PluginDeployer::addProfile(int source)
 
 void PluginDeployer::removeProfile(int profile)
 {
-  if(profile >= num_profiles_ || profile < 0)
+  removeProfileFiles(profile, { hideFile(plugin_file_name_) });
+}
+
+void PluginDeployer::removeProfileFiles(int profile, const std::vector<std::string>& prefixes)
+{
+  if(profile < 0 || profile >= num_profiles_ || num_profiles_ == 1)
     return;
-  std::string plugin_file = hideFile(plugin_file_name_) + EXTENSION + std::to_string(profile);
+  const auto stored_path = [&](const std::string& prefix, int id)
+  { return dest_path_ / (prefix + EXTENSION + std::to_string(id)); };
+
+  // Check every file before moving any of the paired LOOT files.
+  for(const auto& prefix : prefixes)
+  {
+    for(int id = 0; id < num_profiles_; id++)
+    {
+      if(id != current_profile_ && id != profile && !sfs::exists(stored_path(prefix, id)))
+        throw std::runtime_error("Missing plugin profile: " + stored_path(prefix, id).string());
+    }
+  }
   if(profile == current_profile_)
-    setProfile(0);
-  else if(profile < current_profile_)
-    setProfile(current_profile_ - 1);
-  sfs::remove(dest_path_ / plugin_file);
+  {
+    setProfile(profile == 0 ? 1 : 0);
+    if(current_profile_ == profile || num_profiles_ == 1)
+      throw std::runtime_error("Could not activate a replacement plugin profile.");
+  }
+
+  // The active profile uses the live files and has no numbered copies.
+  for(const auto& prefix : prefixes)
+  {
+    sfs::remove(stored_path(prefix, profile));
+    for(int id = profile + 1; id < num_profiles_; id++)
+      if(id != current_profile_)
+        sfs::rename(stored_path(prefix, id), stored_path(prefix, id - 1));
+  }
+  if(current_profile_ > profile)
+    current_profile_--;
   num_profiles_--;
   saveSettings();
 }
@@ -162,22 +198,21 @@ void PluginDeployer::setConflictGroups(const std::vector<std::vector<int>>& newC
          "This will have no effect.");
 }
 
-int PluginDeployer::getNumMods() const
+int PluginDeployer::getNumMods()
 {
   return plugins_.size();
 }
 
-std::vector<std::tuple<int, bool>> PluginDeployer::getLoadorder() const
+std::shared_ptr<TreeItem<DeployerEntry>> PluginDeployer::getLoadorder()
 {
-  std::vector<std::tuple<int, bool>> loadorder;
-  loadorder.reserve(plugins_.size());
+  auto loadorder = std::make_shared<TreeItem<DeployerEntry>>(std::make_shared<DeployerEntry>(true, "Root"), nullptr);
   for(const auto& [plugin, enabled] : plugins_)
   {
     auto iter = source_mods_.find(plugin);
     int id = -1;
     if(iter != source_mods_.end())
       id = iter->second;
-    loadorder.emplace_back(id, enabled);
+    loadorder->emplace_back(make_shared<DeployerModInfo>(false, plugin, "", id, enabled));
   }
   return loadorder;
 }
@@ -198,7 +233,7 @@ bool PluginDeployer::removeMod(int mod_id)
   return false;
 }
 
-bool PluginDeployer::hasMod(int mod_id) const
+bool PluginDeployer::hasMod(int mod_id)
 {
   return false;
 }
@@ -214,7 +249,7 @@ bool PluginDeployer::swapMod(int old_id, int new_id)
 std::vector<ConflictInfo> PluginDeployer::getFileConflicts(
   int mod_id,
   bool show_disabled,
-  std::optional<ProgressNode*> progress_node) const
+  std::optional<ProgressNode*> progress_node)
 {
   if(progress_node)
   {
@@ -337,19 +372,84 @@ void PluginDeployer::updatePlugins()
     if(std::regex_match(file_name, plugin_regex_))
       plugin_files.push_back(file_name);
   }
+
+  // The on-disk plugin state file may have been edited externally (by the game, a launcher,
+  // xEdit, ...) since Limo last wrote it. Treat that file, when present, as the authoritative
+  // source for enabled/disabled flags so external changes are not clobbered by Limo's stale
+  // in-memory state. See limo-app/limo#134.
+  const std::optional<std::map<std::string, bool>> external_state = readExternalPluginState();
+
   for(auto it = plugins_.begin(); it != plugins_.end(); it++)
   {
     if(str::find_if(plugin_files, [&it](const auto& s) { return it->first == s; }) !=
        plugin_files.end())
-      new_plugins.emplace_back(*it);
+    {
+      auto plugin = *it;
+      // For plugins present in both Limo's state and the external file, prefer the externally
+      // observed enabled flag over Limo's potentially stale stored value (limo-app/limo#134).
+      if(external_state)
+      {
+        const auto ext_it = external_state->find(pu::toLowerCase(plugin.first));
+        if(ext_it != external_state->end())
+          plugin.second = ext_it->second;
+      }
+      new_plugins.emplace_back(std::move(plugin));
+    }
+    else
+      // Plugin is listed in the load-order file but has no corresponding file on
+      // disk.  Drop it from the active list and log a warning so users know why
+      // it disappears.  This prevents LOOT's GetPlugin() from returning a null
+      // pointer and crashing when the missing entry is later looked up
+      // (limo-app/limo#185, limo-app/limo#31).
+      log_(Log::LOG_WARNING,
+           std::format("Deployer '{}': Plugin '{}' is listed in '{}' but not found "
+                       "in '{}' — removing from load order.",
+                       name_,
+                       it->first,
+                       plugin_file_name_,
+                       source_path_.string()));
   }
   for(auto it = plugin_files.begin(); it != plugin_files.end(); it++)
   {
-    if(str::find_if(new_plugins, [&it](auto& p) { return p.first == *it; }) == new_plugins.end())
-      new_plugins.emplace_back(*it, true);
+    if(str::find_if(new_plugins, [&it](auto& p) { return p.first == *it; }) != new_plugins.end())
+      continue;
+    // Newly discovered plugin file. If the external state file lists it, honor that flag instead
+    // of unconditionally force-enabling it. Only default to enabled when there is no authoritative
+    // external information for this plugin.
+    bool enabled = true;
+    if(external_state)
+    {
+      const auto ext_it = external_state->find(pu::toLowerCase(*it));
+      if(ext_it != external_state->end())
+        enabled = ext_it->second;
+    }
+    new_plugins.emplace_back(*it, enabled);
   }
   plugins_ = new_plugins;
   writePlugins();
+}
+
+std::optional<std::map<std::string, bool>> PluginDeployer::readExternalPluginState() const
+{
+  const sfs::path state_path = dest_path_ / plugin_file_name_;
+  if(!sfs::exists(state_path))
+    return {};
+
+  std::ifstream plugin_file(state_path);
+  if(!plugin_file.is_open())
+    return {};
+
+  std::map<std::string, bool> state;
+  std::string line;
+  while(getline(plugin_file, line))
+  {
+    std::smatch match;
+    if(std::regex_match(line, match, plugin_file_line_regex_))
+      // Key is lower cased to keep the case-insensitive plugin matching used elsewhere.
+      state[pu::toLowerCase(std::string(match[2]))] = match[1] == "*";
+  }
+  plugin_file.close();
+  return state;
 }
 
 void PluginDeployer::loadPlugins()
@@ -418,6 +518,9 @@ void PluginDeployer::loadSettings()
   }
   num_profiles_ = settings["num_profiles"].asInt();
   current_profile_ = settings["current_profile"].asInt();
+  // Guard against corrupt / out-of-range values from the config file.
+  if(num_profiles_ < 1 || current_profile_ < 0 || current_profile_ >= num_profiles_)
+    resetSettings();
 }
 
 void PluginDeployer::resetSettings()
@@ -469,7 +572,7 @@ void PluginDeployer::updateSourceMods()
     log_(Log::LOG_ERROR,
          std::format("Deployer '{}': Could not find deployed files at '{}'",
                      name_,
-                     deployed_source_path->string()));
+                     source_path_.string()));
     return;
   }
   auto deployed_files = loadDeployedFiles({}, *deployed_source_path);
@@ -549,4 +652,299 @@ std::optional<sfs::path> PluginDeployer::getRootOfTargetDirectory(sfs::path targ
 std::string PluginDeployer::hideFile(const std::string& name)
 {
   return name.starts_with('.') ? name : "." + name;
+}
+
+namespace
+{
+/*! \brief Lower-cases an ASCII string for case-insensitive plugin/master comparison. */
+std::string toLowerAscii(std::string str)
+{
+  for(char& c : str)
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return str;
+}
+
+/*! \brief Reads a little-endian unsigned integer of the given byte width from a buffer. */
+uint32_t readLE(const unsigned char* data, int num_bytes)
+{
+  uint32_t value = 0;
+  for(int i = 0; i < num_bytes; i++)
+    value |= static_cast<uint32_t>(data[i]) << (8 * i);
+  return value;
+}
+
+/*!
+ * \brief Extracts the NUL-terminated master name contained in a MAST field payload.
+ * \param payload Pointer to the field data.
+ * \param size Size of the field data in bytes.
+ * \return The master file name with any trailing NUL bytes stripped.
+ */
+std::string parseMastPayload(const unsigned char* payload, uint32_t size)
+{
+  std::string name(reinterpret_cast<const char*>(payload), size);
+  // MAST strings are NUL terminated; drop the terminator and anything past it.
+  const auto nul_pos = name.find('\0');
+  if(nul_pos != std::string::npos)
+    name.resize(nul_pos);
+  return name;
+}
+} // namespace
+
+std::vector<std::string> PluginDeployer::readPluginMasters(const sfs::path& plugin_path) const
+{
+  std::vector<std::string> masters;
+
+  std::error_code ec;
+  if(!sfs::exists(plugin_path, ec) || ec)
+    return masters;
+
+  std::ifstream file(plugin_path, std::ios::binary);
+  if(!file.is_open())
+    return masters;
+
+  // Read the 4 byte record signature, common to both TES3 and TES4 layouts.
+  char signature[4] = { 0, 0, 0, 0 };
+  if(!file.read(signature, 4))
+    return masters;
+  const std::string sig(signature, 4);
+
+  if(sig == "TES3")
+  {
+    // TES3 (Morrowind / OpenMW) header layout:
+    //   "TES3" | uint32 dataSize | uint32 unknown | uint32 flags | <subrecords...>
+    // Each subrecord: 4 byte type | uint32 size | <size bytes payload>.
+    // The data size counts only the subrecord block that follows the 16 byte header.
+    unsigned char header[12];
+    if(!file.read(reinterpret_cast<char*>(header), 12))
+      return masters;
+    const uint32_t data_size = readLE(header, 4);
+
+    // Cap the allocation: data_size is attacker-controlled and could be up to 4 GiB.
+    // The header record block is small in any legitimate plugin; reject absurd sizes.
+    constexpr uint32_t max_header_block_size = 64u * 1024u * 1024u;
+    if(data_size > max_header_block_size)
+      return masters;
+
+    std::vector<unsigned char> block(data_size);
+    if(data_size > 0 && !file.read(reinterpret_cast<char*>(block.data()), data_size))
+      return masters;
+
+    uint32_t pos = 0;
+    while(pos + 8 <= data_size)
+    {
+      const std::string type(reinterpret_cast<const char*>(block.data() + pos), 4);
+      const uint32_t size = readLE(block.data() + pos + 4, 4);
+      pos += 8;
+      if(size > data_size - pos) // truncated / inconsistent subrecord -> stop safely
+        break;
+      if(type == "MAST" && size > 0)
+        masters.push_back(parseMastPayload(block.data() + pos, size));
+      pos += size;
+    }
+    return masters;
+  }
+
+  if(sig == "TES4")
+  {
+    // TES4 (Oblivion / FO3 / FNV / Skyrim / FO4) header layout:
+    //   24 byte record header: "TES4" | uint32 dataSize | uint32 flags | ... (rest unused here)
+    //   followed by dataSize bytes of fields (subrecords).
+    // Each field: 4 byte type | uint16 size | <size bytes payload>.
+    // The signature already consumed 4 bytes; read the remaining 20 header bytes.
+    unsigned char header[20];
+    if(!file.read(reinterpret_cast<char*>(header), 20))
+      return masters;
+    const uint32_t data_size = readLE(header, 4); // bytes following the 24 byte record header
+
+    // Cap the allocation: data_size is attacker-controlled and could be up to 4 GiB.
+    // The header record block is small in any legitimate plugin; reject absurd sizes.
+    constexpr uint32_t max_header_block_size = 64u * 1024u * 1024u;
+    if(data_size > max_header_block_size)
+      return masters;
+
+    std::vector<unsigned char> block(data_size);
+    if(data_size > 0 && !file.read(reinterpret_cast<char*>(block.data()), data_size))
+      return masters;
+
+    uint32_t pos = 0;
+    while(pos + 6 <= data_size)
+    {
+      const std::string type(reinterpret_cast<const char*>(block.data() + pos), 4);
+      const uint32_t size = readLE(block.data() + pos + 4, 2);
+      pos += 6;
+      if(pos + size > data_size) // truncated / inconsistent field -> stop safely
+        break;
+      if(type == "MAST" && size > 0)
+        masters.push_back(parseMastPayload(block.data() + pos, size));
+      pos += size;
+    }
+    return masters;
+  }
+
+  // Unknown signature: not a recognized plugin header, report no masters.
+  return masters;
+}
+
+std::vector<PluginDeployer::MissingMasterInfo> PluginDeployer::findMissingMasters() const
+{
+  // Build case-insensitive lookups of present plugins and currently enabled plugins.
+  std::set<std::string> present;
+  std::set<std::string> enabled;
+  for(const auto& [name, is_enabled] : plugins_)
+  {
+    const std::string lower = toLowerAscii(name);
+    present.insert(lower);
+    if(is_enabled)
+      enabled.insert(lower);
+  }
+
+  std::vector<MissingMasterInfo> result;
+  for(const auto& [name, is_enabled] : plugins_)
+  {
+    if(!is_enabled) // only enabled plugins can crash the game on load
+      continue;
+
+    std::vector<std::string> masters;
+    try
+    {
+      masters = readPluginMasters(source_path_ / name);
+    }
+    catch(...) // never let a malformed plugin abort the health check
+    {
+      continue;
+    }
+
+    MissingMasterInfo info;
+    info.plugin = name;
+    for(const auto& master : masters)
+    {
+      const std::string lower = toLowerAscii(master);
+      if(!present.contains(lower))
+        info.missing_masters.push_back(master);
+      else if(!enabled.contains(lower))
+        info.disabled_masters.push_back(master);
+    }
+    if(!info.missing_masters.empty() || !info.disabled_masters.empty())
+      result.push_back(std::move(info));
+  }
+
+  // Log a concise summary of the detection result.
+  if(result.empty())
+    log_(Log::LOG_INFO,
+         std::format("Deployer '{}': Master check passed, no missing or disabled masters.", name_));
+  else
+  {
+    log_(Log::LOG_WARNING,
+         std::format("Deployer '{}': {} plugin(s) have unmet master dependencies.",
+                     name_,
+                     result.size()));
+    for(const auto& info : result)
+    {
+      if(!info.missing_masters.empty())
+        log_(Log::LOG_WARNING,
+             std::format("  '{}' is missing master(s): {}",
+                         info.plugin,
+                         std::accumulate(info.missing_masters.begin(),
+                                         info.missing_masters.end(),
+                                         std::string(),
+                                         [](const std::string& a, const std::string& b)
+                                         { return a.empty() ? b : a + ", " + b; })));
+      if(!info.disabled_masters.empty())
+        log_(Log::LOG_WARNING,
+             std::format("  '{}' requires disabled master(s): {}",
+                         info.plugin,
+                         std::accumulate(info.disabled_masters.begin(),
+                                         info.disabled_masters.end(),
+                                         std::string(),
+                                         [](const std::string& a, const std::string& b)
+                                         { return a.empty() ? b : a + ", " + b; })));
+    }
+  }
+
+  return result;
+}
+
+// fork #202: plugin ESM/ESL flag awareness.
+PluginDeployer::PluginFlagInfo PluginDeployer::readPluginFlagInfo(
+  const std::string& plugin_name,
+  const sfs::path& plugin_path) const
+{
+  // Record-header flag bits in the TES4 header's 4 byte flags field.
+  constexpr uint32_t FLAG_MASTER = 0x1;   // ESM / master
+  constexpr uint32_t FLAG_LIGHT = 0x200;  // ESL / light
+
+  PluginFlagInfo info;
+  info.name = plugin_name;
+
+  // Extension hint: a .esl file is always light, a .esm file always a master. This is honored
+  // independently of whether the header could be read.
+  std::string ext = sfs::path(plugin_name).extension().string();
+  ext = toLowerAscii(ext);
+  if(ext == ".esl")
+    info.is_light = true;
+  else if(ext == ".esm")
+    info.is_master = true;
+
+  std::error_code ec;
+  if(!sfs::exists(plugin_path, ec) || ec)
+    return info;
+
+  std::ifstream file(plugin_path, std::ios::binary);
+  if(!file.is_open())
+    return info;
+
+  // The leading record is a 24 byte TES4 header: "TES4" | uint32 dataSize | uint32 flags | ...
+  // The flags field sits at offset 8, so reading the first 12 bytes is sufficient.
+  unsigned char header[12];
+  if(!file.read(reinterpret_cast<char*>(header), 12))
+    return info;
+  const std::string sig(reinterpret_cast<const char*>(header), 4);
+  if(sig != "TES4")
+    return info;
+
+  info.exists = true;
+  const uint32_t flags = readLE(header + 8, 4);
+  if(flags & FLAG_MASTER)
+    info.is_master = true;
+  if(flags & FLAG_LIGHT)
+    info.is_light = true;
+  return info;
+}
+
+// fork #202: plugin ESM/ESL flag awareness.
+std::vector<PluginDeployer::PluginFlagInfo> PluginDeployer::getPluginFlagInfo() const
+{
+  std::vector<PluginFlagInfo> result;
+  result.reserve(plugins_.size());
+  for(const auto& [name, _] : plugins_)
+  {
+    try
+    {
+      result.push_back(readPluginFlagInfo(name, source_path_ / name));
+    }
+    catch(...) // never let a malformed plugin abort the listing
+    {
+      PluginFlagInfo info;
+      info.name = name;
+      result.push_back(std::move(info));
+    }
+  }
+  return result;
+}
+
+// fork #202: plugin ESM/ESL flag awareness.
+std::pair<std::vector<PluginDeployer::PluginFlagInfo>, std::pair<int, int>>
+PluginDeployer::getPluginFlagInfoWithCounts() const
+{
+  std::vector<PluginFlagInfo> plugins = getPluginFlagInfo();
+  int full_count = 0;
+  int light_count = 0;
+  for(const auto& info : plugins)
+  {
+    if(info.is_light)
+      light_count++;
+    else
+      full_count++;
+  }
+  return { std::move(plugins), { full_count, light_count } };
 }

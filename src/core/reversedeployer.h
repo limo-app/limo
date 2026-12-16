@@ -65,7 +65,7 @@ public:
    * \param from_index Index of mod to be moved.
    * \param to_index Destination index.
    */
-  void changeLoadorder(int from_index, int to_index) override;
+  void swapChild(int from_index, int to_index) override;
   /*!
    * \brief Enables or disables the given mod in the load order. Saves changes to disk.
    * \param mod_id Mod to be edited.
@@ -107,12 +107,12 @@ public:
    * \brief Returns the number of managed files.
    * \return The number of plugins.
    */
-  int getNumMods() const override;
+  int getNumMods() override;
   /*!
    * \brief Getter for the current plugin load order.
    * \return The load order.
    */
-  std::vector<std::tuple<int, bool>> getLoadorder() const override;
+  std::shared_ptr<TreeItem<DeployerEntry>> getLoadorder() override;
   /*!
    * \brief Does nothing since this deployer manages its own mods.
    * \param mod_id Ignored.
@@ -133,7 +133,7 @@ public:
    * \param mod_id Ignores
    * \return False.
    */
-  bool hasMod(int mod_id) const override;
+  bool hasMod(int mod_id) override;
   /*!
    * \brief Does nothing since this deployer manages its own mods.
    * \param old_id Ignored.
@@ -151,7 +151,7 @@ public:
   std::vector<ConflictInfo> getFileConflicts(
     int mod_id,
     bool show_disabled = false,
-    std::optional<ProgressNode*> progress_node = {}) const override;
+    std::optional<ProgressNode*> progress_node = {}) override;
   /*!
    * \brief Checks for conflicts with other mods.
    * Two mods are conflicting if they share at least one record.
@@ -301,7 +301,7 @@ private:
   /*! \brief Contains all files and their enabled status for the currently deployed load order. */
   std::vector<std::pair<std::filesystem::path, bool>> deployed_loadorder_;
   /*! \brief Contains all files which should be ignored by this deployer. */
-  std::unordered_set<std::string> ignored_files_;
+  std::unordered_set<std::string> ignored_paths_;
   /*! \brief Currently deployed profile. */
   int deployed_profile_ = -1;
   /*! \brief If true: Store files on a per profile basis. Else: All profiles use the same files. */
@@ -314,6 +314,14 @@ private:
   /*! \brief The total number of files in the target directory during previous deployment. */
   int number_of_files_in_target_ = 0;
 
+  /*!
+   * \brief Checks that a relative path stays within the given base directory.
+   * \param relative_path Untrusted relative path (e.g. loaded from JSON).
+   * \param base Base directory the path must not escape.
+   * \return True if relative_path is relative and (base / relative_path) stays within base.
+   */
+  static bool isPathWithinBase(const std::filesystem::path& relative_path,
+                               const std::filesystem::path& base);
   /*! \brief Reads a list of ignored files from the ignore list file. */
   void readIgnoredFiles();
   /*! \brief Writes the list of ignored files to disk. */

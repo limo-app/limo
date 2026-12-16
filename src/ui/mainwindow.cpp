@@ -1,7 +1,11 @@
 #include "mainwindow.h"
+#include "resourcepaths.h"
 #include "../core/deployerfactory.h"
+#include "../core/importers/mo2importer.h"
 #include "../core/log.h"
+#ifdef LIMO_WITH_LOOT
 #include "../core/lootdeployer.h"
+#endif
 #include "./ui_mainwindow.h"
 #include "addappdialog.h"
 #include "adddeployerdialog.h"
@@ -13,10 +17,19 @@
 #include "colors.h"
 #include "core/consts.h"
 #include "core/cryptography.h"
+#include "core/deployerfactory.h"
 #include "core/installer.h"
+#include "core/remote/linkimporter.h"
 #include "deployerlistview.h"
+#include "deploypreviewdialog.h" // fork feature #49: deploy dry-run / preview
+#include "deployverifydialog.h" // fork #53
+#include "deployedfilestreedialog.h" // fork #11
+#include "healthcheckdialog.h" // fork #50
 #include "editmanualtagsdialog.h"
 #include "enterapipwdialog.h"
+#ifdef LIMO_WITH_LOOT
+#include "lootuserlistdialog.h" // fork #31
+#endif
 #include "modlistproxymodel.h"
 #include "movemoddialog.h"
 #include "settingsdialog.h"
@@ -24,17 +37,39 @@
 #include "versionboxdelegate.h"
 #include <QCheckBox>
 #include <QDesktopServices>
+#include <QApplication>
+#include <QInputDialog>
+#include <QFile>
+#include <QFileDialog>
+#include <QDockWidget> // fork #8: host the Downloads panel
 #include <QMessageBox>
 #include <QMetaType>
 #include <QPainter>
 #include <QPalette>
 #include <QPushButton>
+#include <QColorDialog> // fork #199
+#include <QDateTime> // fork #54
+#include <QDialog> // fork #212
+#include <QDialogButtonBox> // fork #212
+#include <QTableWidget> // fork #212
+#include <QDragEnterEvent> // fork #16
+#include <QDropEvent> // fork #16
+#include <QMimeData> // fork #16
+#include <QLabel> // fork #25
+#include <QVBoxLayout> // fork #25
 #include <QScrollBar>
 #include <QSettings>
+#include <QTextStream>
 #include <QToolButton>
 #include <QtConcurrent/QtConcurrent>
+#include <algorithm>
+#include <numeric>
 #include <ranges>
 #include <regex>
+#include <unordered_map>
+#include <sys/wait.h>
+
+#include <iostream>
 
 namespace str = std::ranges;
 namespace stv = std::views;
@@ -63,6 +98,11 @@ Q_DECLARE_METATYPE(ExternalChangesInfo);
 Q_DECLARE_METATYPE(FileChangeChoices);
 Q_DECLARE_METATYPE(Tool);
 Q_DECLARE_METATYPE(ImportModInfo);
+Q_DECLARE_METATYPE(std::vector<ModRule>);
+Q_DECLARE_METATYPE(std::vector<std::string>);
+Q_DECLARE_METATYPE(std::vector<std::vector<int>>);
+// fork #8: queued connections carry the download queue snapshot across threads
+Q_DECLARE_METATYPE(std::vector<DownloadQueueItem>);
 
 
 MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWindow)
@@ -88,27 +128,92 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
   setupIcons();
   setupIpcServer();
   addAction(ui->actionSelect_All);
+  // fork #24: add the save-game manager as a new tab in the main tab widget.
+  save_manager_widget_ = new SaveManagerWidget(this);
+  ui->app_tab_widget->addTab(save_manager_widget_, "Saves");
   setWindowTitle("Limo");
+
+  // ---- fork #8: persistent download queue panel -----------------------------
+  // Host the DownloadsWidget in a dockable panel and wire it to the (worker-thread)
+  // ApplicationManager via queued connections. All queue mutations happen in the
+  // ApplicationManager; the widget is a pure view refreshed by downloadQueueChanged.
+  downloads_widget_ = new DownloadsWidget(this);
+  auto* downloads_dock = new QDockWidget("Downloads", this);
+  downloads_dock->setObjectName("downloads_dock");
+  downloads_dock->setWidget(downloads_widget_);
+  addDockWidget(Qt::BottomDockWidgetArea, downloads_dock);
+  downloads_dock->hide(); // hidden by default; user can show it via the dock toggle
+  qRegisterMetaType<std::vector<DownloadQueueItem>>("std::vector<DownloadQueueItem>");
+  connect(app_manager_,
+          &ApplicationManager::downloadQueueChanged,
+          downloads_widget_,
+          &DownloadsWidget::onDownloadQueueChanged,
+          Qt::QueuedConnection);
+  connect(downloads_widget_,
+          &DownloadsWidget::requestDownloadQueue,
+          app_manager_,
+          &ApplicationManager::requestDownloadQueue);
+  connect(downloads_widget_,
+          &DownloadsWidget::cancelDownload,
+          app_manager_,
+          &ApplicationManager::cancelDownload,
+          Qt::DirectConnection);
+  connect(downloads_widget_, &DownloadsWidget::retryDownload, this, [this](int id, bool direct)
+  {
+    if(currentApp() < 0)
+    {
+      onReceiveError("Download retry", "Select the original application before retrying.");
+      return;
+    }
+    ImportModInfo info;
+    info.app_id = currentApp();
+    info.action_type = ImportModInfo::download;
+    info.retry_download_id = id;
+    if(!direct && !initNexusApiKey())
+      return;
+    mod_import_queue_.push(info);
+    importMod();
+  });
+  connect(downloads_widget_,
+          &DownloadsWidget::removeDownload,
+          app_manager_,
+          &ApplicationManager::removeDownload);
+  // request the initial queue snapshot (marshalled onto the worker thread)
+  QMetaObject::invokeMethod(
+    app_manager_, &ApplicationManager::requestDownloadQueue, Qt::QueuedConnection);
+  // ---- end fork #8 ----------------------------------------------------------
+
+  setupEmptyStateOverlay(); // fork #25
+
   Log::info("Startup complete");
 }
 
 MainWindow::~MainWindow()
 {
+  // The worker writes to disk; never terminate() it mid-write as that can corrupt mod state.
+  // Ask its event loop to quit and wait (without a hard short timeout) for any in-flight
+  // filesystem operations to finish before tearing anything down.
   worker_thread_->quit();
-  worker_thread_->wait(5000);
-  if(worker_thread_->isRunning())
-    worker_thread_->terminate();
+  worker_thread_->wait();
+  Log::clearPrinters();
+  delete app_manager_;
   delete worker_thread_;
   delete ui;
-  delete app_manager_;
 }
 
 void MainWindow::closeEvent(QCloseEvent* event)
 {
+  if(operations_busy_ || import_active_ || mo2_pending_app_id_ >= 0)
+  {
+    setStatusMessage(tr("Wait for the current operation to finish before closing Limo."), 5000);
+    event->ignore();
+    return;
+  }
   QSettings settings = QSettings(QCoreApplication::applicationName());
   settings.setValue("main/geometry", saveGeometry());
   settings.setValue("main/state", saveState());
   settings.setValue("current_tab", ui->app_tab_widget->currentIndex());
+  // Save the real app ID so it can be restored correctly regardless of sort order.
   settings.setValue("current_app", currentApp());
   settings.setValue("ask_remove_from_deployer", ask_remove_from_deployer_);
   settings.setValue("ask_remove_mod", ask_remove_mod_);
@@ -118,11 +223,178 @@ void MainWindow::closeEvent(QCloseEvent* event)
   settings.setValue("ask_remove_profile", ask_remove_profile_);
   settings.setValue("ask_remove_backup_target", ask_remove_backup_target_);
   settings.setValue("ask_remove_tool", ask_remove_tool_);
-  settings.setValue("mod_list_sort_column",
-                    ui->mod_list->horizontalHeader()->sortIndicatorSection());
-  settings.setValue("mod_list_sort_order", ui->mod_list->horizontalHeader()->sortIndicatorOrder());
+  settings.setValue("mod_list_sort_column", ui->mod_list->header()->sortIndicatorSection());
+  settings.setValue("mod_list_sort_order", ui->mod_list->header()->sortIndicatorOrder());
+  settings.setValue("sort_apps_alphabetically", sort_apps_alphabetically_);
+  // Persist column widths and sort indicator for both lists (fork #142 / Vortex#23247).
+  settings.setValue("mod_list_header_state", ui->mod_list->header()->saveState());
+  settings.setValue("deployer_list_header_state", ui->deployer_list->header()->saveState());
   ipc_server_->shutdown();
   event->accept();
+}
+
+// fork #25: build the first-run / no-application empty-state overlay.
+void MainWindow::setupEmptyStateOverlay()
+{
+  empty_state_overlay_ = new QFrame(centralWidget());
+  empty_state_overlay_->setObjectName("empty_state_overlay");
+  empty_state_overlay_->setFrameShape(QFrame::NoFrame);
+  // Semi-opaque backdrop so the overlay reads as a distinct empty state.
+  empty_state_overlay_->setAutoFillBackground(true);
+  empty_state_overlay_->setStyleSheet(
+    "#empty_state_overlay { background-color: palette(window); }");
+
+  auto* layout = new QVBoxLayout(empty_state_overlay_);
+  layout->setAlignment(Qt::AlignCenter);
+  layout->setSpacing(16);
+
+  auto* title = new QLabel(tr("No applications yet"), empty_state_overlay_);
+  QFont title_font = title->font();
+  title_font.setPointSizeF(title_font.pointSizeF() * 1.6);
+  title_font.setBold(true);
+  title->setFont(title_font);
+  title->setAlignment(Qt::AlignCenter);
+
+  auto* hint = new QLabel(
+    tr("Click \"+ Add application\" or import an existing setup to get started."),
+    empty_state_overlay_);
+  hint->setAlignment(Qt::AlignCenter);
+  hint->setWordWrap(true);
+
+  empty_state_button_ = new QPushButton(tr("Add application"), empty_state_overlay_);
+  empty_state_button_->setIcon(QIcon::fromTheme("list-add"));
+  empty_state_button_->setCursor(Qt::PointingHandCursor);
+  empty_state_button_->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
+  // Reuse the existing add-application action (app_tool_button's CTA target).
+  connect(
+    empty_state_button_, &QPushButton::clicked, this, &MainWindow::onAddAppButtonClicked);
+
+  // Autoscan entry point: opens Add-App straight into the Steam import flow, which lists
+  // installed games and flags the ones Limo has a preset for.
+  auto* scan_button = new QPushButton(tr("Scan for installed games"), empty_state_overlay_);
+  scan_button->setIcon(QIcon::fromTheme("system-search"));
+  scan_button->setCursor(Qt::PointingHandCursor);
+  scan_button->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
+  connect(scan_button, &QPushButton::clicked, this, &MainWindow::onScanForGamesClicked);
+
+  // fork #234: showcase a few common bundled presets as one-click tiles. Each opens the
+  // Add-App dialog with that game's preset pre-selected. Only tiles for games Limo actually
+  // ships a preset for are shown, so the row stays honest even if the bundle changes.
+  static const std::vector<std::pair<const char*, const char*>> showcase_presets{
+    { "489830", "Skyrim SE" },     { "377160", "Fallout 4" },
+    { "292030", "The Witcher 3" }, { "1091500", "Cyberpunk 2077" },
+    { "413150", "Stardew Valley" }, { "22380", "Fallout: New Vegas" }
+  };
+  auto* showcase_caption = new QLabel(tr("Or set up a popular game:"), empty_state_overlay_);
+  showcase_caption->setAlignment(Qt::AlignCenter);
+  auto* showcase_row = new QWidget(empty_state_overlay_);
+  auto* showcase_layout = new QHBoxLayout(showcase_row);
+  showcase_layout->setAlignment(Qt::AlignCenter);
+  const QIcon showcase_icon =
+    QIcon::fromTheme("applications-games", QIcon::fromTheme("input-gaming"));
+  int showcase_count = 0;
+  for(const auto& [app_id, label] : showcase_presets)
+  {
+    if(!AddAppDialog::hasGameConfig(app_id))
+      continue;
+    auto* tile = new QToolButton(showcase_row);
+    tile->setText(tr(label));
+    tile->setIcon(showcase_icon);
+    tile->setIconSize(QSize(32, 32));
+    tile->setToolButtonStyle(Qt::ToolButtonTextUnderIcon);
+    tile->setAutoRaise(true);
+    tile->setCursor(Qt::PointingHandCursor);
+    tile->setToolTip(tr("Add %1 using its bundled preset").arg(tr(label)));
+    const QString id = QString::fromUtf8(app_id);
+    connect(tile, &QToolButton::clicked, this, [this, id]() { onShowcasePresetClicked(id); });
+    showcase_layout->addWidget(tile);
+    showcase_count++;
+  }
+
+  layout->addStretch();
+  layout->addWidget(title, 0, Qt::AlignCenter);
+  layout->addWidget(hint, 0, Qt::AlignCenter);
+  layout->addWidget(empty_state_button_, 0, Qt::AlignCenter);
+  layout->addWidget(scan_button, 0, Qt::AlignCenter);
+  if(showcase_count > 0)
+  {
+    layout->addSpacing(8);
+    layout->addWidget(showcase_caption, 0, Qt::AlignCenter);
+    layout->addWidget(showcase_row, 0, Qt::AlignCenter);
+  }
+  else
+  {
+    showcase_caption->hide();
+    showcase_row->hide();
+  }
+  layout->addStretch();
+
+  empty_state_overlay_->hide();
+  empty_state_overlay_->raise();
+  updateEmptyStateOverlayGeometry();
+}
+
+// fork #25: keep the overlay covering the whole central area.
+void MainWindow::updateEmptyStateOverlayGeometry()
+{
+  if(empty_state_overlay_ && centralWidget())
+    empty_state_overlay_->setGeometry(centralWidget()->rect());
+}
+
+// fork #25
+void MainWindow::resizeEvent(QResizeEvent* event)
+{
+  QMainWindow::resizeEvent(event);
+  updateEmptyStateOverlayGeometry();
+}
+
+// fork #16: returns the local archive files among the dropped URLs (by extension allowlist).
+static QList<QUrl> archiveUrlsFromMime(const QMimeData* mime)
+{
+  QList<QUrl> archives;
+  if(!mime || !mime->hasUrls())
+    return archives;
+  static const QStringList kExtensions{ ".zip", ".7z",  ".rar", ".tar", ".gz",
+                                        ".bz2", ".xz",  ".tgz", ".tbz", ".tbz2",
+                                        ".lzma", ".zst", ".archive", ".fomod" };
+  for(const QUrl& url : mime->urls())
+  {
+    if(!url.isLocalFile())
+      continue;
+    const QString lower = url.toLocalFile().toLower();
+    for(const QString& ext : kExtensions)
+    {
+      if(lower.endsWith(ext))
+      {
+        archives.append(url);
+        break;
+      }
+    }
+  }
+  return archives;
+}
+
+// fork #16: accept drags that contain at least one local archive file, but only when an
+// application is selected so the import target is well defined.
+void MainWindow::dragEnterEvent(QDragEnterEvent* event)
+{
+  if(currentApp() >= 0 && !archiveUrlsFromMime(event->mimeData()).isEmpty())
+    event->acceptProposedAction();
+  else
+    QMainWindow::dragEnterEvent(event);
+}
+
+// fork #16: install the dropped archive(s) via the normal local-import path.
+void MainWindow::dropEvent(QDropEvent* event)
+{
+  const QList<QUrl> archives = archiveUrlsFromMime(event->mimeData());
+  if(currentApp() < 0 || archives.isEmpty())
+  {
+    QMainWindow::dropEvent(event);
+    return;
+  }
+  event->acceptProposedAction();
+  onModAdded(archives);
 }
 
 void MainWindow::setCmdArgument(std::string argument)
@@ -187,6 +459,16 @@ void MainWindow::setupConnections()
   qRegisterMetaType<FileChangeChoices>();
   qRegisterMetaType<Tool>();
   qRegisterMetaType<ImportModInfo>();
+  qRegisterMetaType<std::vector<PrunableArchive>>(); // fork #145
+  qRegisterMetaType<std::vector<RestorePoint>>(); // fork #54
+  qRegisterMetaType<std::vector<PluginDeployer::PluginFlagInfo>>(); // fork #202
+  qRegisterMetaType<std::vector<Deployer::DeploymentPlan>>(); // fork #49
+  qRegisterMetaType<std::vector<PluginCleanInfoView>>(); // fork #212
+  qRegisterMetaType<std::vector<std::filesystem::path>>(); // fork #145/#208
+  qRegisterMetaType<std::vector<ModRule>>();
+  qRegisterMetaType<std::vector<std::string>>();
+  qRegisterMetaType<std::vector<std::vector<int>>>();
+  qRegisterMetaType<QList<int>>("QList<int>"); // fork #236
 
   connect(this, &MainWindow::getModInfo,
           app_manager_, &ApplicationManager::getModInfo);
@@ -204,10 +486,18 @@ void MainWindow::setupConnections()
           app_manager_, &ApplicationManager::uninstallMods);
   connect(this, &MainWindow::setModStatus,
           app_manager_, &ApplicationManager::setModStatus);
-  connect(this, &MainWindow::changeLoadorder,
-          app_manager_, &ApplicationManager::changeLoadorder);
+  connect(this, &MainWindow::commitChanges,
+          app_manager_, &ApplicationManager::commitChanges);
   connect(this, &MainWindow::deployMods,
           app_manager_, &ApplicationManager::deployMods);
+  connect(this, &MainWindow::forceRedeployMods, // fork #208
+          app_manager_, &ApplicationManager::forceRedeployMods);
+  connect(this, &MainWindow::requestPrunableArchives, // fork #145
+          app_manager_, &ApplicationManager::requestPrunableArchives);
+  connect(this, &MainWindow::pruneArchives, // fork #145
+          app_manager_, &ApplicationManager::pruneArchives);
+  connect(app_manager_, &ApplicationManager::sendPrunableArchives, // fork #145
+          this, &MainWindow::onPrunableArchives);
   connect(this, &MainWindow::addApplication,
           app_manager_, &ApplicationManager::addApplication);
   connect(this, &MainWindow::addDeployer,
@@ -225,7 +515,7 @@ void MainWindow::setupConnections()
   connect(this, &MainWindow::removeApplication,
           app_manager_, &ApplicationManager::removeApplication);
   connect(this, &MainWindow::removeModFromDeployer,
-          app_manager_, &ApplicationManager::removeModFromDeployer);
+          app_manager_, &ApplicationManager::removeNodeFromDeployer);
   connect(app_manager_, &ApplicationManager::completedOperations,
           this, &MainWindow::onCompletedOperations);
   connect(this, &MainWindow::changeModName,
@@ -256,6 +546,25 @@ void MainWindow::setupConnections()
           app_manager_, &ApplicationManager::addProfile);
   connect(this, &MainWindow::removeProfile,
           app_manager_, &ApplicationManager::removeProfile);
+  // fork #232/#242: modpacks plumbing.
+  connect(this, &MainWindow::setPackActive,
+          app_manager_, &ApplicationManager::setPackActive);
+  connect(this, &MainWindow::getPackInfo,
+          app_manager_, &ApplicationManager::getPackInfo);
+  connect(app_manager_, &ApplicationManager::sendPackInfo,
+          this, &MainWindow::onGetPackInfo);
+  connect(this, &MainWindow::addPack, app_manager_, &ApplicationManager::addPack);
+  connect(this, &MainWindow::removePack, app_manager_, &ApplicationManager::removePack);
+  connect(this, &MainWindow::renamePack, app_manager_, &ApplicationManager::renamePack);
+  connect(this, &MainWindow::setPackNotes, app_manager_, &ApplicationManager::setPackNotes);
+  connect(this, &MainWindow::setPackMods, app_manager_, &ApplicationManager::setPackMods);
+  connect(this, &MainWindow::addManualTag,
+          app_manager_, &ApplicationManager::addManualTag);
+  // fork #236: existing-Steam-id lookup for batch-import dedupe.
+  connect(this, &MainWindow::getSteamAppIds,
+          app_manager_, &ApplicationManager::getSteamAppIds);
+  connect(app_manager_, &ApplicationManager::sendSteamAppIds,
+          this, &MainWindow::onGetSteamAppIds);
   connect(this, &MainWindow::getProfileNames,
           app_manager_, &ApplicationManager::getProfileNames);
   connect(app_manager_, &ApplicationManager::sendProfileNames,
@@ -278,8 +587,74 @@ void MainWindow::setupConnections()
           app_manager_, &ApplicationManager::changeModVersion);
   connect(this, &MainWindow::sortModsByConflicts,
           app_manager_, &ApplicationManager::sortModsByConflicts);
-  connect(ui->deployer_list, &DeployerListView::modMoved,
-          this, &MainWindow::onModMoved);
+  connect(this, &MainWindow::setModNote,
+          app_manager_, &ApplicationManager::setModNote);
+  connect(this, &MainWindow::setModColor, // fork #199
+          app_manager_, &ApplicationManager::setModColor);
+  connect(this, &MainWindow::setModCategory, // fork #198
+          app_manager_, &ApplicationManager::setModCategory);
+  connect(this, &MainWindow::mergeMods, // fork #148
+          app_manager_, &ApplicationManager::mergeMods);
+  connect(this, &MainWindow::setUpdateIgnored,
+          app_manager_, &ApplicationManager::setUpdateIgnored);
+  connect(this, &MainWindow::exportModArchive,
+          app_manager_, &ApplicationManager::exportModArchive);
+  connect(this, &MainWindow::updateModFromLocal, // fork #66
+          app_manager_, &ApplicationManager::updateModFromLocal);
+  connect(this, &MainWindow::refreshReverseDeployers, // fork #81
+          app_manager_, &ApplicationManager::refreshReverseDeployers);
+  connect(this, &MainWindow::createRestorePoint, // fork #54
+          app_manager_, &ApplicationManager::createRestorePoint);
+  connect(this, &MainWindow::requestRestorePoints, // fork #54
+          app_manager_, &ApplicationManager::requestRestorePoints);
+  connect(this, &MainWindow::restoreRestorePoint, // fork #54
+          app_manager_, &ApplicationManager::restoreRestorePoint);
+  connect(this, &MainWindow::deleteRestorePoint, // fork #54
+          app_manager_, &ApplicationManager::deleteRestorePoint);
+  connect(app_manager_, &ApplicationManager::sendRestorePoints, // fork #54
+          this, &MainWindow::onRestorePoints);
+  connect(this, &MainWindow::requestPluginFlags, // fork #202
+          app_manager_, &ApplicationManager::requestPluginFlags);
+  connect(app_manager_, &ApplicationManager::sendPluginFlags, // fork #202
+          this, &MainWindow::onPluginFlags);
+  connect(this, &MainWindow::requestDeploymentPreview, // fork #49
+          app_manager_, &ApplicationManager::requestDeploymentPreview);
+  connect(app_manager_, &ApplicationManager::sendDeploymentPlans, // fork #49
+          this, &MainWindow::onDeploymentPlans);
+  connect(this, &MainWindow::requestPluginCleanInfo, // fork #212
+          app_manager_, &ApplicationManager::requestPluginCleanInfo);
+  connect(app_manager_, &ApplicationManager::sendPluginCleanInfo, // fork #212
+          this, &MainWindow::onPluginCleanInfo);
+  connect(this, &MainWindow::setTw3VanillaScriptsRoot, // fork #59
+          app_manager_, &ApplicationManager::setTw3VanillaScriptsRoot);
+  connect(this, &MainWindow::setModPinned,
+          app_manager_, &ApplicationManager::setModPinned);
+  connect(this, &MainWindow::getModRulesFor,
+          app_manager_, &ApplicationManager::getModRulesFor);
+  connect(app_manager_, &ApplicationManager::sendModRules,
+          this, &MainWindow::onGetModRules);
+  connect(this, &MainWindow::setModRulesFor,
+          app_manager_, &ApplicationManager::setModRulesFor);
+  connect(this, &MainWindow::getGroupData,
+          app_manager_, &ApplicationManager::getGroupData);
+  connect(app_manager_, &ApplicationManager::sendGroupData,
+          this, &MainWindow::onGetGroupData);
+  connect(this, &MainWindow::setGroupName,
+          app_manager_, &ApplicationManager::setGroupName);
+  connect(this, &MainWindow::setGroupNotes,
+          app_manager_, &ApplicationManager::setGroupNotes);
+  connect(this, &MainWindow::dissolveGroup,
+          app_manager_, &ApplicationManager::dissolveGroup);
+  connect(this, &MainWindow::mergeTw3Scripts,
+          app_manager_, &ApplicationManager::mergeTw3Scripts);
+  connect(this, &MainWindow::mergeTw3Config,
+          app_manager_, &ApplicationManager::mergeTw3Config);
+  connect(this, &MainWindow::getCyberpunkSetupInfo,
+          app_manager_, &ApplicationManager::getCyberpunkSetupInfo);
+  connect(this, &MainWindow::deployRedMods,
+          app_manager_, &ApplicationManager::deployRedMods);
+  connect(app_manager_, &ApplicationManager::sendGameToolResult,
+          this, &MainWindow::onGameToolResult);
   connect(this, &MainWindow::extractArchive,
           app_manager_, &ApplicationManager::extractArchive);
   connect(app_manager_, &ApplicationManager::extractionComplete,
@@ -288,8 +663,7 @@ void MainWindow::setupConnections()
           this, &MainWindow::onReceiveLogMessage);
   connect(ui->deployer_list, &ModListView::modAdded,
           this, &MainWindow::onModAdded);
-  connect(ui->deployer_list, &ModListView::modStatusChanged,
-          this, &MainWindow::onDeployerBoxChange);
+  connect(this, &MainWindow::changeLoadorder, app_manager_, &ApplicationManager::movePlugin);
   connect(version_deledate_, &VersionBoxDelegate::modVersionChanged,
           this, &MainWindow::onModVersionEdited);
   connect(version_deledate_, &VersionBoxDelegate::activeGroupMemberChanged,
@@ -435,6 +809,25 @@ void MainWindow::setupLists()
   ui->mod_list->setItemDelegateForColumn(ModListModel::tags_col, mod_list_cell_delegate_);
   mod_list_proxy_->setSourceModel(mod_list_model_);
   ui->mod_list->setModel(mod_list_proxy_);
+  // Highlight mods that conflict with the currently selected one (limo-app/limo#143).
+  connect(ui->mod_list->selectionModel(),
+          &QItemSelectionModel::currentRowChanged,
+          this,
+          [this](const QModelIndex& current, const QModelIndex&)
+          {
+            if(!current.isValid())
+            {
+              mod_list_model_->clearConflictHighlight();
+              return;
+            }
+            const auto src = mod_list_proxy_->mapToSource(current);
+            const int mod_id = mod_list_model_->data(src, ModListModel::mod_id_role).toInt();
+            const auto iter = mod_conflict_groups_.find(mod_id);
+            if(iter == mod_conflict_groups_.end())
+              mod_list_model_->setConflictHighlight(mod_id, {});
+            else
+              mod_list_model_->setConflictHighlight(mod_id, iter->second);
+          });
   ui->mod_list->setColumnWidth(ModListModel::action_col, 55);
   ui->mod_list->setColumnWidth(ModListModel::id_col, 50);
   mod_list_proxy_->setFilterKeyColumn(ModListModel::name_col);
@@ -443,9 +836,21 @@ void MainWindow::setupLists()
   mod_list_proxy_->setSortRole(ModListModel::sort_role);
   mod_list_proxy_->setSortCaseSensitivity(Qt::CaseInsensitive);
   ui->mod_list->sortByColumn(ModListModel::time_col, Qt::SortOrder::DescendingOrder);
+  // Make all mod list columns interactively resizable (fork #142 / Vortex#23247).
+  // The name column keeps its natural width from resizeColumnToContents; the user
+  // can drag any header border to override it.  Column widths are persisted via
+  // QHeaderView::saveState / restoreState in closeEvent / loadSettings.
+  ui->mod_list->header()->setSectionResizeMode(QHeaderView::Interactive);
 
   // deployer list
   deployer_model_ = new DeployerListModel(this);
+  connect(deployer_model_, &DeployerListModel::modStatusChanged,
+          this, &MainWindow::onDeployerBoxChange);
+  connect(deployer_model_, &DeployerListModel::orderChanged, this, &MainWindow::onModMoved);
+  connect(deployer_model_, &DeployerListModel::pluginMoved, this, [this](int from, int to) {
+    emit changeLoadorder(currentApp(), currentDeployer(), from, to);
+    emit getDeployerInfo(currentApp(), currentDeployer());
+  });
   deployer_list_proxy_ = new DeployerListProxyModel(ui->deployer_list_row_count_label, this);
   deployer_list_cell_delegate_ = new TableCellDelegate(deployer_list_proxy_, ui->deployer_list);
   ui->deployer_list->setItemDelegateForColumn(DeployerListModel::name_col,
@@ -460,8 +865,11 @@ void MainWindow::setupLists()
   deployer_list_proxy_->setFilterCaseSensitivity(Qt::CaseInsensitive);
   deployer_list_proxy_->setFilterRole(Qt::DisplayRole);
   ui->deployer_list->setAcceptDrops(true);
+  ui->deployer_list->setDragEnabled(true);
   ui->deployer_list->setDropIndicatorShown(true);
   ui->deployer_list->setEnableDragReorder(true);
+  // Make deployer list columns interactively resizable (fork #142 / Vortex#23247).
+  ui->deployer_list->header()->setSectionResizeMode(QHeaderView::Interactive);
 
   // backup list
   ui->backup_list->setStyleSheet("QTableView{margin-top:6}");
@@ -515,15 +923,88 @@ void MainWindow::setupMenus()
           this,
           &MainWindow::onModListContextMenu);
   mod_list_menu_ = new QMenu(this);
+  edit_note_action_ = new QAction("Edit Note...", this);
+  edit_note_action_->setToolTip("Attach a free-text note to this mod");
+  connect(edit_note_action_, &QAction::triggered, this, &MainWindow::onEditModNote);
+  pin_version_action_ = new QAction("Pin Version", this);
+  pin_version_action_->setToolTip("Keep this mod at its current version and skip it in update checks");
+  connect(pin_version_action_, &QAction::triggered, this, &MainWindow::onPinModVersion);
+  unpin_version_action_ = new QAction("Unpin Version", this);
+  unpin_version_action_->setToolTip("Allow this mod to be updated again");
+  connect(unpin_version_action_, &QAction::triggered, this, &MainWindow::onUnpinModVersion);
+  mod_rules_action_ = new QAction("Mod Rules...", this);
+  mod_rules_action_->setToolTip("Edit dependency and conflict rules for this mod");
+  connect(mod_rules_action_, &QAction::triggered, this, &MainWindow::onEditModRules);
+  manage_groups_action_ = new QAction("Manage Groups...", this);
+  manage_groups_action_->setToolTip("View and edit all version groups for this app");
+  connect(manage_groups_action_, &QAction::triggered, this, &MainWindow::onManageGroups);
+  set_color_action_ = new QAction("Set Colour...", this); // fork #199
+  set_color_action_->setToolTip("Assign a highlight colour to the selected mod(s)");
+  connect(set_color_action_, &QAction::triggered, this, &MainWindow::onSetModColor);
+  clear_color_action_ = new QAction("Clear Colour", this); // fork #199
+  clear_color_action_->setToolTip("Remove the highlight colour from the selected mod(s)");
+  connect(clear_color_action_, &QAction::triggered, this, &MainWindow::onClearModColor);
+  edit_config_action_ = new QAction("Edit Config...", this); // fork #200
+  edit_config_action_->setToolTip("Edit configuration files shipped by this mod");
+  connect(edit_config_action_, &QAction::triggered, this, &MainWindow::onEditModConfig);
+  set_category_action_ = new QAction("Set Category...", this); // fork #198
+  set_category_action_->setToolTip("Assign an organisational category to the selected mod(s)");
+  connect(set_category_action_, &QAction::triggered, this, &MainWindow::onSetModCategory);
+  merge_mods_action_ = new QAction("Merge into...", this); // fork #148
+  merge_mods_action_->setToolTip("Merge the selected mods' files into one of them, removing the others");
+  connect(merge_mods_action_, &QAction::triggered, this, &MainWindow::onMergeMods);
+  preview_files_action_ = new QAction("Preview Files...", this); // fork #209
+  preview_files_action_->setToolTip("Preview textures, text and other asset files shipped by this mod");
+  connect(preview_files_action_, &QAction::triggered, this, &MainWindow::onPreviewModFiles);
+  update_from_local_action_ = new QAction("Update from Local...", this); // fork #66
+  update_from_local_action_->setToolTip(
+    "Replace this mod's files from a local archive, keeping its name, tags, load order and rules");
+  connect(update_from_local_action_, &QAction::triggered, this, &MainWindow::onUpdateModFromLocal);
+  ignore_updates_action_ = new QAction("Ignore Updates", this);
+  ignore_updates_action_->setCheckable(true);
+  ignore_updates_action_->setToolTip(
+    "Suppress update notifications for the selected mod(s) until toggled off");
+  connect(ignore_updates_action_, &QAction::triggered, this, &MainWindow::onIgnoreUpdates);
+  export_archive_action_ = new QAction("Export Archive...", this);
+  export_archive_action_->setToolTip("Export this mod's staged files to a zip archive");
+  connect(export_archive_action_, &QAction::triggered, this, &MainWindow::onExportModArchive);
   QList<QAction*> mod_list_actions{ ui->actionadd_to_deployer,      ui->actionAdd_to_Group,
                                     ui->actionbrowse_mod_files,     ui->actionRemove_from_Group,
                                     ui->actionRemove_Mods,          ui->actionRemove_Other_Versions,
                                     ui->actionEdit_Tags_for_mods,   ui->actionUpdate_Tags,
                                     ui->actionEdit_Mod_Sources,     ui->actionShow_Nexus_Page,
                                     ui->actionReinstall_From_Local, ui->actionCheck_For_Updates,
-                                    ui->actionSuppress_Update };
+                                    ui->actionSuppress_Update,       edit_note_action_,
+                                    pin_version_action_,            unpin_version_action_,
+                                    mod_rules_action_,               manage_groups_action_,
+                                    set_color_action_,               clear_color_action_,
+                                    edit_config_action_,             set_category_action_,
+                                    merge_mods_action_,              preview_files_action_,
+                                    update_from_local_action_,       ignore_updates_action_,
+                                    export_archive_action_ };
   std::sort(mod_list_actions.begin(), mod_list_actions.end(), sort_actions);
   mod_list_menu_->addActions(mod_list_actions);
+
+  bulk_enable_action_ = new QAction("Enable selected mods", this);
+  bulk_enable_action_->setIcon(QIcon::fromTheme("checkbox"));
+  connect(bulk_enable_action_, &QAction::triggered, this, &MainWindow::onBulkEnable);
+  bulk_disable_action_ = new QAction("Disable selected mods", this);
+  connect(
+    bulk_disable_action_, &QAction::triggered, this, &MainWindow::onBulkDisable);
+  bulk_add_tag_action_ = new QAction("Add tag to selected mods", this);
+  bulk_add_tag_action_->setIcon(QIcon::fromTheme("tag"));
+  connect(
+    bulk_add_tag_action_, &QAction::triggered, this, &MainWindow::onBulkAddTag);
+  bulk_remove_tag_action_ = new QAction("Remove tag from selected mods", this);
+  connect(bulk_remove_tag_action_,
+          &QAction::triggered,
+          this,
+          &MainWindow::onBulkRemoveTag);
+  QList<QAction*> bulk_actions{
+    bulk_enable_action_, bulk_disable_action_, bulk_add_tag_action_, bulk_remove_tag_action_
+  };
+  mod_list_menu_->addSeparator();
+  mod_list_menu_->addActions(bulk_actions);
 
   ui->deployer_list->setContextMenuPolicy(Qt::CustomContextMenu);
   connect(ui->deployer_list,
@@ -531,11 +1012,40 @@ void MainWindow::setupMenus()
           this,
           &MainWindow::onDeployerListContextMenu);
   deployer_list_menu_ = new QMenu(this);
+  conflict_detail_action_ = new QAction("Conflict Details...", this);
+  conflict_detail_action_->setToolTip("Show which files this mod wins and loses against other mods");
+  connect(conflict_detail_action_, &QAction::triggered, this, &MainWindow::onConflictDetails);
+  rename_separator_action_ = new QAction("Rename Separator", this); // fork #10
+  rename_separator_action_->setToolTip("Rename this separator");
+  connect(rename_separator_action_, &QAction::triggered, this, &MainWindow::onRenameSeparator);
+  delete_separator_action_ = new QAction("Delete Separator", this); // fork #10
+  delete_separator_action_->setToolTip("Delete this separator; its mods move up to the parent level");
+  connect(delete_separator_action_, &QAction::triggered, this, &MainWindow::onDeleteSeparator);
+  merge_tw3_scripts_action_ = new QAction("Merge Witcher 3 Scripts (experimental)...", this);
+  merge_tw3_scripts_action_->setToolTip(
+    "Merge conflicting WitcherScript (.ws) files across the enabled mods of this deployer");
+  connect(merge_tw3_scripts_action_, &QAction::triggered, this, &MainWindow::onMergeTw3Scripts);
+  merge_tw3_config_action_ = new QAction("Merge Witcher 3 Config (experimental)...", this);
+  merge_tw3_config_action_->setToolTip(
+    "Merge each enabled mod's input.xml fragment into the game's shared input.xml");
+  connect(merge_tw3_config_action_, &QAction::triggered, this, &MainWindow::onMergeTw3Config);
+  cyberpunk_setup_action_ = new QAction("Cyberpunk 2077 Setup...", this);
+  cyberpunk_setup_action_->setToolTip(
+    "Show the Cyberpunk 2077 Proton setup checklist and a deploy-mode safety check");
+  connect(cyberpunk_setup_action_, &QAction::triggered, this, &MainWindow::onCyberpunkSetup);
+  deploy_redmods_action_ = new QAction("Deploy REDmods (experimental)...", this);
+  deploy_redmods_action_->setToolTip(
+    "Lay out enabled REDmods and run redMod.exe deploy under Proton");
+  connect(deploy_redmods_action_, &QAction::triggered, this, &MainWindow::onDeployRedmods);
   QList<QAction*> deployer_list_actions{
     ui->actionremove_from_deployer, ui->actionget_file_conflicts,
     ui->actionget_mod_conflicts,    ui->actionmove_mod,
     ui->actionbrowse_mod_files,     ui->actionSort_Mods,
-    ui->actionAdd_to_Ignore_List
+    ui->actionAdd_to_Ignore_List,   conflict_detail_action_,
+    merge_tw3_scripts_action_,      merge_tw3_config_action_,
+    cyberpunk_setup_action_,        deploy_redmods_action_,
+    ui->actionExport_Mod_List,      rename_separator_action_,
+    delete_separator_action_
   };
   std::sort(deployer_list_actions.begin(), deployer_list_actions.end(), sort_actions);
   deployer_list_menu_->addActions(deployer_list_actions);
@@ -554,6 +1064,69 @@ void MainWindow::setupMenus()
   backup_list_menu_->addActions(backup_list_actions);
 
   ui->actionEdit_Tags_for_mods->setIcon(QIcon::fromTheme("tag"));
+
+  // fork #114: add a "Mod Repositories" entry to the (otherwise empty) menu bar
+  // that opens the OMM network repository dialog.
+  QMenu* tools_menu = menuBar()->addMenu(tr("Tools"));
+  QAction* repositories_action = tools_menu->addAction(tr("Mod Repositories"));
+  connect(
+    repositories_action, &QAction::triggered, this, &MainWindow::onOpenRepositoriesDialog);
+  // fork #203: instance dashboard / overview.
+  QAction* dashboard_action = tools_menu->addAction(tr("Instance Dashboard"));
+  connect(dashboard_action, &QAction::triggered, this, &MainWindow::onShowInstanceDashboard);
+  // fork #208: force a clean purge + redeploy of all deployers.
+  QAction* redeploy_action = tools_menu->addAction(tr("Force Redeploy (purge && rebuild)"));
+  connect(redeploy_action, &QAction::triggered, this, &MainWindow::onForceRedeploy);
+  // fork #145: bulk-remove outdated downloaded archive versions.
+  QAction* prune_action = tools_menu->addAction(tr("Remove Old Archive Versions"));
+  connect(prune_action, &QAction::triggered, this, &MainWindow::onPruneArchives);
+  // fork #201: BSA/BA2 archive browser & extractor.
+  QAction* bsa_action = tools_menu->addAction(tr("BSA/BA2 Archive Browser"));
+  connect(bsa_action, &QAction::triggered, this, &MainWindow::onOpenBsaBrowser);
+  // fork #202: plugin ESM/ESL flag overview.
+  QAction* plugin_flags_action = tools_menu->addAction(tr("Plugin ESM/ESL Flags"));
+  connect(plugin_flags_action, &QAction::triggered, this, &MainWindow::onShowPluginFlags);
+  // fork #211: Nexus news / announcements feed.
+  QAction* nexus_news_action = tools_menu->addAction(tr("Nexus News"));
+  connect(nexus_news_action, &QAction::triggered, this, &MainWindow::onShowNexusNews);
+  // fork #197: import a Wabbajack modlist and queue its Nexus downloads.
+  QAction* wabbajack_action = tools_menu->addAction(tr("Import Wabbajack Modlist..."));
+  connect(wabbajack_action, &QAction::triggered, this, &MainWindow::onImportWabbajack);
+  // fork #233: paste-a-link mod importer (GitHub Releases; FS ModHub when enabled).
+  QAction* url_import_action = tools_menu->addAction(tr("Import Mod from URL..."));
+  connect(url_import_action, &QAction::triggered, this, &MainWindow::onImportModFromUrl);
+  // fork #232: toggleable modpacks (multiple active at once; union deploys).
+  QAction* modpacks_action = tools_menu->addAction(tr("Modpacks..."));
+  connect(modpacks_action, &QAction::triggered, this, &MainWindow::onShowModpacks);
+  // fork #241: sync mods from a Farming Simulator dedicated server.
+  QAction* fs_server_action = tools_menu->addAction(tr("Farming Simulator Server Mods..."));
+  connect(fs_server_action, &QAction::triggered, this, &MainWindow::onShowFsServerMods);
+  // fork #49: dry-run deployment preview.
+  QAction* deploy_preview_action = tools_menu->addAction(tr("Preview Deployment Changes"));
+  connect(deploy_preview_action, &QAction::triggered, this, &MainWindow::onShowDeploymentPreview);
+  // fork #212: LOOT dirty/clean plugin info.
+  QAction* plugin_clean_action = tools_menu->addAction(tr("Plugin Cleaning Info (LOOT)"));
+  connect(plugin_clean_action, &QAction::triggered, this, &MainWindow::onShowPluginCleanInfo);
+  // fork #59: configure the Witcher 3 vanilla scripts folder for 3-way script merges.
+  QAction* tw3_vanilla_action =
+    tools_menu->addAction(tr("Set Witcher 3 Vanilla Scripts Folder..."));
+  connect(tw3_vanilla_action, &QAction::triggered, this, &MainWindow::onSetTw3VanillaScriptsRoot);
+  // fork #54: deploy restore points.
+  QAction* restore_points_action = tools_menu->addAction(tr("Restore Points"));
+  connect(restore_points_action, &QAction::triggered, this, &MainWindow::onShowRestorePoints);
+  // fork #78: a "View" menu with a checkable toggle for the Tools pane.
+  QMenu* view_menu = menuBar()->addMenu(tr("View"));
+  show_tools_pane_action_ = view_menu->addAction(tr("Show Tools Pane"));
+  show_tools_pane_action_->setCheckable(true);
+  show_tools_pane_action_->setChecked(true);
+  connect(
+    show_tools_pane_action_, &QAction::toggled, this, &MainWindow::onToggleToolsPane);
+  // fork #1/#2: Add a "Collections" menu with Import/Export actions.
+  QMenu* collections_menu = menuBar()->addMenu("Collections");
+  QAction* import_collection_action = collections_menu->addAction("Import Collection");
+  QAction* export_collection_action = collections_menu->addAction("Export Collection");
+  connect(import_collection_action, &QAction::triggered, this, &MainWindow::onImportCollection);
+  connect(export_collection_action, &QAction::triggered, this, &MainWindow::onExportCollection);
 }
 
 void MainWindow::setupDialogs()
@@ -657,6 +1230,35 @@ void MainWindow::setupDialogs()
           this,
           &MainWindow::onBusyDialogAborted);
 
+  manage_mod_rules_dialog_ = std::make_unique<ManageModRulesDialog>();
+  connect(manage_mod_rules_dialog_.get(),
+          &ManageModRulesDialog::rulesChanged,
+          this,
+          &MainWindow::onModRulesChanged);
+
+  manage_groups_dialog_ = std::make_unique<ManageGroupsDialog>();
+  connect(manage_groups_dialog_.get(),
+          &ManageGroupsDialog::groupRenamed,
+          this,
+          &MainWindow::onGroupRenamed);
+  connect(manage_groups_dialog_.get(),
+          &ManageGroupsDialog::groupNotesChanged,
+          this,
+          &MainWindow::onGroupNotesChanged);
+  connect(manage_groups_dialog_.get(),
+          &ManageGroupsDialog::groupDissolved,
+          this,
+          &MainWindow::onGroupDissolved);
+  connect(manage_groups_dialog_.get(),
+          &ManageGroupsDialog::activeGroupMemberChanged,
+          this,
+          [this](int app_id, int group, int mod_id)
+          {
+            emit changeActiveGroupMember(app_id, group, mod_id);
+            if(app_id == currentApp())
+              emit getModInfo(app_id);
+          });
+
   edit_auto_tags_dialog_ = std::make_unique<EditAutoTagsDialog>();
   connect(edit_auto_tags_dialog_.get(),
           &EditAutoTagsDialog::tagsEdited,
@@ -683,6 +1285,15 @@ void MainWindow::setupDialogs()
           this,
           &MainWindow::onModDownloadRequested);
 
+  // BEGIN feature #33: in-app NexusMods browsing/search.
+  // Route the browser's install signal through the existing download/import slot.
+  nexus_browser_dialog_ = std::make_unique<NexusBrowserDialog>();
+  connect(nexus_browser_dialog_.get(),
+          &NexusBrowserDialog::installModRequested,
+          this,
+          &MainWindow::onModDownloadRequested);
+  // END feature #33.
+
   external_changes_dialog_ = std::make_unique<ExternalChangesDialog>();
   connect(external_changes_dialog_.get(),
           &ExternalChangesDialog::externalChangesDialogCompleted,
@@ -702,6 +1313,24 @@ void MainWindow::setupDialogs()
           &ExportAppConfigDialog::dialogClosed,
           this,
           &MainWindow::onBusyDialogAborted);
+
+  // fork #45: MO2 import dialog
+  import_mo2_dialog_ = std::make_unique<ImportMo2Dialog>(this);
+  connect(import_mo2_dialog_.get(),
+          &ImportMo2Dialog::importAccepted,
+          this,
+          &MainWindow::onImportMo2DialogAccepted);
+  // fork #1/#2: Nexus Collection import/export dialog. Import reuses the same per-mod
+  // download slot as the NexusMods browser (#33).
+  collection_dialog_ = std::make_unique<CollectionDialog>(this);
+  connect(collection_dialog_.get(),
+          &CollectionDialog::modDownloadRequested,
+          this,
+          &MainWindow::onModDownloadRequested);
+  connect(collection_dialog_.get(),
+          &CollectionDialog::collectionError,
+          this,
+          &MainWindow::onReceiveError);
 }
 
 void MainWindow::updateModList(const std::vector<ModInfo>& mod_info)
@@ -720,7 +1349,10 @@ void MainWindow::updateDeployerList(const DeployerInfo& depl_info)
 
 int MainWindow::currentApp()
 {
-  return ui->app_selection_box->currentIndex();
+  const int display_idx = ui->app_selection_box->currentIndex();
+  if(display_idx < 0 || display_idx >= static_cast<int>(app_combo_id_map_.size()))
+    return display_idx; // fallback: identity mapping when map is not yet populated
+  return app_combo_id_map_[display_idx];
 }
 
 int MainWindow::currentDeployer()
@@ -768,9 +1400,34 @@ void MainWindow::setupButtons()
   edit_app_action_->setText("Edit");
   edit_app_action_->setIcon(QIcon::fromTheme("editor"));
   connect(edit_app_action_, &QAction::triggered, this, &MainWindow::on_edit_app_button_clicked);
+  // Sort applications alphabetically toggle (limo-app/limo#226).
+  sort_apps_alpha_action_ = new QAction(this);
+  sort_apps_alpha_action_->setToolTip("Sort applications alphabetically by name");
+  sort_apps_alpha_action_->setText("Sort alphabetically");
+  sort_apps_alpha_action_->setCheckable(true);
+  sort_apps_alpha_action_->setIcon(QIcon::fromTheme("view-sort-ascending"));
+  connect(sort_apps_alpha_action_, &QAction::toggled, this, &MainWindow::onSortAppsAlphaToggled);
+  // fork #45: Import Mod Organizer 2 setup action
+  import_mo2_action_ = new QAction(this);
+  import_mo2_action_->setToolTip("Import a Mod Organizer 2 setup into Limo");
+  import_mo2_action_->setText("Import MO2");
+  import_mo2_action_->setIcon(QIcon::fromTheme("document-import"));
+  connect(import_mo2_action_, &QAction::triggered, this, &MainWindow::onImportMo2ActionTriggered);
+  // BEGIN feature #33: action opening the in-app NexusMods browser for the current app.
+  browse_nexus_action_ = new QAction(this);
+  browse_nexus_action_->setToolTip("Browse and search mods on NexusMods");
+  browse_nexus_action_->setText("Browse NexusMods");
+  browse_nexus_action_->setIcon(QIcon::fromTheme("globe"));
+  connect(browse_nexus_action_, &QAction::triggered, this, &MainWindow::onBrowseNexusTriggered);
+  // END feature #33.
   QMenu* app_menu = new QMenu(this);
-  app_menu->addActions(
-    QList<QAction*>{ run_app_action_, add_app_action_, remove_app_action_, edit_app_action_ });
+  app_menu->addActions(QList<QAction*>{ run_app_action_,
+                                        add_app_action_,
+                                        remove_app_action_,
+                                        edit_app_action_,
+                                        sort_apps_alpha_action_,
+                                        import_mo2_action_,
+                                        browse_nexus_action_ });
   ui->app_tool_button->setDefaultAction(run_app_action_);
   ui->app_tool_button->setMenu(app_menu);
 
@@ -790,11 +1447,61 @@ void MainWindow::setupButtons()
   edit_deployer_action_->setText("Edit");
   edit_deployer_action_->setIcon(QIcon::fromTheme("editor"));
   connect(edit_deployer_action_, &QAction::triggered, this, &MainWindow::onEditDeployerMenuClicked);
+  // fork #53: deployment integrity verification action.
+  verify_deployer_action_ = new QAction(this);
+  verify_deployer_action_->setToolTip("Verify deployed files against staging");
+  verify_deployer_action_->setText("Verify Deployment");
+  verify_deployer_action_->setIcon(QIcon::fromTheme("emblem-checked"));
+  connect(
+    verify_deployer_action_, &QAction::triggered, this, &MainWindow::onVerifyDeployerMenuClicked);
+  // fork #11: action showing the deployed file tree with per-file mod origin.
+  deployed_files_tree_action_ = new QAction(this);
+  deployed_files_tree_action_->setToolTip("Show deployed files and their origin mod");
+  deployed_files_tree_action_->setText("Deployed Files");
+  deployed_files_tree_action_->setIcon(QIcon::fromTheme("view-list-tree"));
+  connect(deployed_files_tree_action_,
+          &QAction::triggered,
+          this,
+          &MainWindow::onDeployedFilesTreeMenuClicked);
+  // fork #50: health-check action.
+  health_check_deployer_action_ = new QAction(this);
+  health_check_deployer_action_->setToolTip("Check the deployment for problems");
+  health_check_deployer_action_->setText("Health Check");
+  health_check_deployer_action_->setIcon(QIcon::fromTheme("emblem-important"));
+  connect(health_check_deployer_action_,
+          &QAction::triggered,
+          this,
+          &MainWindow::onHealthCheckDeployerMenuClicked);
+  // fork #149: load-order bisect action.
+  bisect_deployer_action_ = new QAction(this);
+  bisect_deployer_action_->setToolTip("Bisect Load Order");
+  bisect_deployer_action_->setText("Bisect");
+  bisect_deployer_action_->setIcon(QIcon::fromTheme("edit-find"));
+  connect(
+    bisect_deployer_action_, &QAction::triggered, this, &MainWindow::onBisectDeployerMenuClicked);
+#ifdef LIMO_WITH_LOOT
+  // fork #31: action to open the LOOT user-metadata (userlist.yaml) editor.
+  edit_loot_userlist_action_ = new QAction(this);
+  edit_loot_userlist_action_->setToolTip("Edit LOOT user metadata (groups, load-after rules)");
+  edit_loot_userlist_action_->setText("Edit LOOT user metadata");
+  edit_loot_userlist_action_->setIcon(QIcon::fromTheme("editor"));
+  connect(edit_loot_userlist_action_,
+          &QAction::triggered,
+          this,
+          &MainWindow::onEditLootUserlistMenuClicked);
+#endif
   QMenu* deployer_menu = new QMenu(this);
   deployer_menu->addActions(QList<QAction*>{ add_deployer_action_,
                                              remove_deployer_action_,
                                              edit_deployer_action_,
+                                             verify_deployer_action_,
+                                             deployed_files_tree_action_, // fork #11
+                                             health_check_deployer_action_, // fork #50
+                                             bisect_deployer_action_, // fork #149
                                              ui->actionbrowse_deployer_files });
+#ifdef LIMO_WITH_LOOT
+  deployer_menu->addAction(edit_loot_userlist_action_); // fork #31
+#endif
   ui->deployer_tool_button->setDefaultAction(add_deployer_action_);
   ui->deployer_tool_button->setMenu(deployer_menu);
 
@@ -814,9 +1521,19 @@ void MainWindow::setupButtons()
   edit_profile_action_->setText("Edit");
   edit_profile_action_->setIcon(QIcon::fromTheme("editor"));
   connect(edit_profile_action_, &QAction::triggered, this, &MainWindow::onEditProfileButtonClicked);
+  // fork #232: duplicate the current profile (inherits its load order, enabled set and packs)
+  // for fast per-map / per-save setups.
+  QAction* duplicate_profile_action = new QAction(this);
+  duplicate_profile_action->setToolTip("Duplicate the current profile");
+  duplicate_profile_action->setText("Duplicate");
+  duplicate_profile_action->setIcon(QIcon::fromTheme("edit-copy"));
+  connect(duplicate_profile_action,
+          &QAction::triggered,
+          this,
+          &MainWindow::onDuplicateProfileButtonClicked);
   QMenu* profile_menu = new QMenu(this);
-  profile_menu->addActions(
-    QList<QAction*>{ add_profile_action_, remove_profile_action_, edit_profile_action_ });
+  profile_menu->addActions(QList<QAction*>{
+    add_profile_action_, duplicate_profile_action, remove_profile_action_, edit_profile_action_ });
   ui->profile_tool_button->setDefaultAction(add_profile_action_);
   ui->profile_tool_button->setMenu(profile_menu);
 
@@ -849,15 +1566,65 @@ void MainWindow::showEditDeployerDialog(int deployer)
   add_deployer_dialog_->show();
 }
 
+void MainWindow::onOpenRepositoriesDialog()
+{
+  // fork #114: lazily create the dialog and wire its install signal into the
+  // existing download/import flow.
+  if(!repositories_dialog_)
+  {
+    repositories_dialog_ = std::make_unique<RepositoriesDialog>(this);
+    connect(repositories_dialog_.get(),
+            &RepositoriesDialog::installPackageRequested,
+            this,
+            &MainWindow::onRepositoryInstallRequested);
+  }
+  repositories_dialog_->show();
+  repositories_dialog_->raise();
+  repositories_dialog_->activateWindow();
+}
+
+void MainWindow::onRepositoryInstallRequested(remote::RemoteDownloadInfo info)
+{
+  // fork #114: route the already-resolved direct download URL through the
+  // existing import queue. The download itself is performed by the established
+  // ApplicationManager flow; nothing is re-implemented here.
+  ImportModInfo import_info;
+  import_info.app_id = currentApp();
+  import_info.action_type = ImportModInfo::download;
+  import_info.remote_download_url = info.download_url;
+  import_info.remote_file_name = info.file_name;
+  import_info.remote_file_version = info.version;
+  import_info.name_overwrite = info.package_name;
+  import_info.version_overwrite = info.version;
+
+  const bool was_empty = mod_import_queue_.empty();
+  mod_import_queue_.push(import_info);
+  if(was_empty)
+    importMod();
+}
+
 void MainWindow::importMod()
 {
+  if(import_active_ || mo2_pending_app_id_ >= 0 || mod_import_queue_.empty())
+    return;
   ImportModInfo info = mod_import_queue_.top();
+  mod_import_queue_.pop();
+  if(info.app_id != currentApp())
+  {
+    onReceiveError("Mod import", "The application changed before this import could start.");
+    importMod();
+    return;
+  }
+  import_active_ = true;
   setBusyStatus(true);
   if(info.action_type == ImportModInfo::download)
   {
-    if(!initNexusApiKey())
+    // fork #233/#114: a pre-resolved direct download (paste-a-link importer, OMM repository)
+    // never touches the Nexus API, so don't gate it on a Nexus API key.
+    const bool needs_nexus_key = info.retry_download_id < 0 && info.remote_download_url.empty();
+    if(needs_nexus_key && !initNexusApiKey())
     {
-      mod_import_queue_.pop();
+      import_active_ = false;
       setBusyStatus(false);
       if(!mod_import_queue_.empty())
         importMod();
@@ -879,7 +1646,9 @@ void MainWindow::importMod()
         onReceiveError(
           "File system error",
           std::format("Error while trying to delete '{}'", info.target_path.string()).c_str());
+        import_active_ = false;
         setBusyStatus(false);
+        importMod();
         return;
       }
     }
@@ -891,6 +1660,7 @@ void MainWindow::importMod()
 
 void MainWindow::setBusyStatus(bool busy, bool show_progress_bar, bool disable_app_launch)
 {
+  operations_busy_ = busy;
   enableModifyApps(!busy);
   enableModifyBackups(!busy);
   enableModifyDeployers(!busy);
@@ -915,7 +1685,8 @@ int MainWindow::getColumnIndex(QTableWidget* table, QString col_name)
 {
   for(int i = 0; i < table->columnCount(); i++)
   {
-    if(table->horizontalHeaderItem(i)->text() == col_name)
+    QTableWidgetItem* item = table->horizontalHeaderItem(i);
+    if(item && item->text() == col_name)
       return i;
   }
   return -1;
@@ -928,54 +1699,33 @@ void MainWindow::setStatusMessage(QString message, int timeout_ms)
 
 void MainWindow::setupLog()
 {
-  // main log
-  Log::log_printers.push_back(
-    [show_error = &show_log_on_error_,
-     show_warning = &show_log_on_warning_,
-     log = ui->log_frame,
-     log_container = ui->log_container,
-     orange = colors::ORANGE,
-     red = colors::RED,
-     blue = colors::LIGHT_BLUE,
-     text_color = palette().color(QPalette::Text)](std::string message, Log::LogLevel level)
+  auto addPrinter = [this](QPlainTextEdit* log)
+  {
+    auto print = [this, log](const std::string& message, Log::LogLevel level)
     {
-      QColor color = text_color;
+      QColor color = palette().color(QPalette::Text);
       if(level == Log::LOG_WARNING)
-        color = orange;
+        color = colors::ORANGE;
       else if(level == Log::LOG_ERROR)
-        color = red;
+        color = colors::RED;
       else if(level == Log::LOG_DEBUG)
-        color = blue;
+        color = colors::LIGHT_BLUE;
       log->moveCursor(QTextCursor::End);
-      log->appendHtml(QString("<p style='color: " + color.name(QColor::HexRgb) + "'>") +
-                      QString(message.c_str()).toHtmlEscaped() + "</p>");
-      if(*show_error && level <= Log::LOG_ERROR || *show_warning && level <= Log::LOG_WARNING)
-        log_container->setVisible(true);
-    });
-  // tool log
-  Log::log_printers.push_back(
-    [show_error = &show_log_on_error_,
-     show_warning = &show_log_on_warning_,
-     log = ui->tool_log_frame,
-     log_container = ui->log_container,
-     orange = colors::ORANGE,
-     red = colors::RED,
-     blue = colors::LIGHT_BLUE,
-     text_color = palette().color(QPalette::Text)](std::string message, Log::LogLevel level)
+      log->appendHtml(QString("<p style='color: %1'>").arg(color.name(QColor::HexRgb)) +
+                      QString::fromStdString(message).toHtmlEscaped().replace("\n", "<br/>") +
+                      "</p>");
+      if((show_log_on_error_ && level <= Log::LOG_ERROR) ||
+         (show_log_on_warning_ && level <= Log::LOG_WARNING))
+        ui->log_container->setVisible(true);
+    };
+    Log::addPrinter([this, print](std::string message, Log::LogLevel level)
     {
-      QColor color = text_color;
-      if(level == Log::LOG_WARNING)
-        color = orange;
-      else if(level == Log::LOG_ERROR)
-        color = red;
-      else if(level == Log::LOG_DEBUG)
-        color = blue;
-      log->moveCursor(QTextCursor::End);
-      log->appendHtml(QString("<p style='color: " + color.name(QColor::HexRgb) + "'>") +
-                      QString(message.c_str()).toHtmlEscaped() + "</p>");
-      if(*show_error && level <= Log::LOG_ERROR || *show_warning && level <= Log::LOG_WARNING)
-        log_container->setVisible(true);
+      QMetaObject::invokeMethod(this, [print, message = std::move(message), level]
+                               { print(message, level); });
     });
+  };
+  addPrinter(ui->log_frame);
+  addPrinter(ui->tool_log_frame);
 
   QStringList config_paths = QStandardPaths::standardLocations(QStandardPaths::AppConfigLocation);
   if(!config_paths.empty())
@@ -990,12 +1740,10 @@ void MainWindow::setupLog()
   connect(button, &QPushButton::pressed, this, &MainWindow::onLogButtonPressed);
 }
 
-QPair<QString, int> MainWindow::runCommand(QString command, bool ignore_flatpak)
+QPair<QString, int> MainWindow::runCommand(QString command)
 {
   QString output;
   std::array<char, 128> buffer;
-  if(is_a_flatpak_ && !ignore_flatpak)
-    command = "flatpak-spawn --host " + command;
   command += "  2>&1";
   auto pipe = popen(command.toStdString().c_str(), "r");
   if(pipe == nullptr)
@@ -1008,14 +1756,25 @@ QPair<QString, int> MainWindow::runCommand(QString command, bool ignore_flatpak)
     if(fgets(buffer.data(), buffer.size(), pipe) != nullptr)
       output += buffer.data();
   }
-  int ret_code = pclose(pipe) / 256;
+  int status = pclose(pipe);
+  int ret_code;
+  if(status == -1)
+    ret_code = -1;
+  else if(WIFEXITED(status))
+    ret_code = WEXITSTATUS(status);
+  else if(WIFSIGNALED(status))
+    ret_code = -WTERMSIG(status);
+  else
+    ret_code = -1;
   return { output, ret_code };
 }
 
 void MainWindow::runConcurrent(QString command, QString name, QString type, bool ignore_flatpak)
 {
-  Log::info(
-    ("Running " + type.toLower() + " '" + name + "' with command '" + command + "'").toStdString());
+  // Do not log the raw command: it may contain credentials, tokens or other secret-looking
+  // arguments passed to external tools. The full command remains visible to the user in the edit
+  // dialogs.
+  Log::info(("Running " + type.toLower() + " '" + name + "'").toStdString());
   auto watcher = new QFutureWatcher<QPair<QString, int>>;
   connect(
     watcher,
@@ -1029,7 +1788,9 @@ void MainWindow::runConcurrent(QString command, QString name, QString type, bool
                   .toStdString());
       delete watcher;
     });
-  auto future = QtConcurrent::run(this, &MainWindow::runCommand, command, ignore_flatpak);
+  if(is_a_flatpak_ && !ignore_flatpak)
+    command = "flatpak-spawn --host " + command;
+  auto future = QtConcurrent::run([command] { return runCommand(command); });
   watcher->setFuture(future);
 }
 
@@ -1041,11 +1802,16 @@ void MainWindow::loadSettings()
   int tab = settings.value("current_tab", 0).toInt();
   if(ui->app_tab_widget->count() > tab)
     ui->app_tab_widget->setCurrentIndex(tab);
+  // fork #78: restore Tools pane visibility (default shown). Setting the action's checked
+  // state triggers onToggleToolsPane via the toggled signal, which applies the visibility.
+  if(show_tools_pane_action_)
+    show_tools_pane_action_->setChecked(settings.value("show_tools_pane", true).toBool());
   ask_remove_from_deployer_ = settings.value("ask_remove_from_deployer", true).toBool();
   ask_remove_mod_ = settings.value("ask_remove_mod", true).toBool();
   ask_remove_profile_ = settings.value("ask_remove_profile", true).toBool();
   mod_list_slider_pos_ = settings.value("mod_list_slider_pos", 0).toInt();
   deployer_list_slider_pos_ = settings.value("deployer_list_slider_pos", 0).toInt();
+#ifdef LIMO_WITH_LOOT
   LootDeployer::LIST_URLS[loot::GameType::fo3] =
     settings.value("fo3_url", LootDeployer::DEFAULT_LIST_URLS.at(loot::GameType::fo3).c_str())
       .toString()
@@ -1091,6 +1857,7 @@ void MainWindow::loadSettings()
     settings.value("prelude_url", LootDeployer::DEFAULT_PRELUDE_URL.c_str())
       .toString()
       .toStdString();
+#endif
   deploy_for_all_ = settings.value("deploy_for_all", true).toBool();
   show_log_on_error_ = settings.value("log_on_error", true).toBool();
   show_log_on_warning_ = settings.value("log_on_warning", true).toBool();
@@ -1105,17 +1872,37 @@ void MainWindow::loadSettings()
   const bool has_nexus_account = settings.value("info_is_valid", false).toBool();
   ui->check_mod_updates_button->setVisible(has_nexus_account);
   settings.endGroup();
-  const int mod_list_sort_column =
-    settings.value("mod_list_sort_column", ModListModel::time_col).toInt();
-  const int mod_list_sort_order =
-    settings.value("mod_list_sort_order", Qt::SortOrder::DescendingOrder).toInt();
-  if(mod_list_sort_column >= 0 && mod_list_sort_column < mod_list_model_->columnCount() &&
-     (mod_list_sort_order == Qt::SortOrder::DescendingOrder ||
-      mod_list_sort_order == Qt::SortOrder::AscendingOrder))
+  // Restore column widths for both lists (fork #142 / Vortex#23247).
+  // saveState / restoreState also encodes the sort indicator, so prefer it;
+  // fall back to the legacy mod_list_sort_column/order keys only when no
+  // header state has been saved yet.
+  const QByteArray mod_list_header_state =
+    settings.value("mod_list_header_state").toByteArray();
+  if(!mod_list_header_state.isEmpty())
   {
-    ui->mod_list->sortByColumn(mod_list_sort_column,
-                               static_cast<Qt::SortOrder>(mod_list_sort_order));
+    ui->mod_list->header()->restoreState(mod_list_header_state);
   }
+  else
+  {
+    // Legacy fallback: explicit sort column / order (pre-#142 settings).
+    const int mod_list_sort_column =
+      settings.value("mod_list_sort_column", ModListModel::time_col).toInt();
+    const int mod_list_sort_order =
+      settings.value("mod_list_sort_order", Qt::SortOrder::DescendingOrder).toInt();
+    if(mod_list_sort_column >= 0 && mod_list_sort_column < mod_list_model_->columnCount() &&
+       (mod_list_sort_order == Qt::SortOrder::DescendingOrder ||
+        mod_list_sort_order == Qt::SortOrder::AscendingOrder))
+    {
+      ui->mod_list->sortByColumn(mod_list_sort_column,
+                                 static_cast<Qt::SortOrder>(mod_list_sort_order));
+    }
+  }
+  const QByteArray deployer_list_header_state =
+    settings.value("deployer_list_header_state").toByteArray();
+  if(!deployer_list_header_state.isEmpty())
+    ui->deployer_list->header()->restoreState(deployer_list_header_state);
+  sort_apps_alphabetically_ = settings.value("sort_apps_alphabetically", false).toBool();
+  sort_apps_alpha_action_->setChecked(sort_apps_alphabetically_);
 }
 
 void MainWindow::setTabWidgetStyleSheet()
@@ -1247,7 +2034,8 @@ bool MainWindow::initNexusApiKey()
 void MainWindow::setupIpcServer()
 {
   ipc_server_ = std::make_unique<IpcServer>();
-  ipc_server_->setup();
+  if(!ipc_server_->setup())
+    Log::warning("Could not enable Nexus link forwarding.");
   connect(ipc_server_.get(), &IpcServer::receivedMessage, this, &MainWindow::onReceiveIpcMessage);
 }
 
@@ -1278,12 +2066,24 @@ void MainWindow::initUiWithoutApps(bool has_apps)
   // other
   ui->app_tab_widget->setEnabled(has_apps);
   ui->search_field->setEnabled(has_apps);
+  // fork #25: show the empty-state overlay when no application is configured.
+  if(empty_state_overlay_)
+  {
+    if(has_apps)
+      empty_state_overlay_->hide();
+    else
+    {
+      updateEmptyStateOverlayGeometry();
+      empty_state_overlay_->raise();
+      empty_state_overlay_->show();
+    }
+  }
 }
 
 void MainWindow::checkForContainers()
 {
-  if(getenv("container"))
-    is_a_flatpak_ = getenv("container") == std::string("flatpak");
+  const char* container = getenv("container");
+  is_a_flatpak_ = container && std::string(container) == "flatpak";
   Installer::setIsAFlatpak(is_a_flatpak_);
   Log::debug(is_a_flatpak_ ? "Running as a flatpak" : "Running natively");
 }
@@ -1293,6 +2093,7 @@ void MainWindow::updateOutdatedSettings()
   auto settings = QSettings(QCoreApplication::applicationName());
   previous_app_version_ = settings.value("app_version", "1.0.4").toString();
 
+#ifdef LIMO_WITH_LOOT
   if(versionIsLessOrEqual(previous_app_version_, "1.0.4"))
   {
     const std::map<std::string, std::string> old_urls = {
@@ -1330,6 +2131,7 @@ void MainWindow::updateOutdatedSettings()
     }
     Log::info("Default LOOT masterlist URLs have been updated");
   }
+#endif
 
   settings.setValue("app_version", QString(APP_VERSION));
 }
@@ -1342,12 +2144,19 @@ bool MainWindow::versionIsLessOrEqual(QString current_version, QString target_ve
   if(std::regex_search(target_version.toStdString(), regex))
     return false;
 
-  for(const auto& [cur_sub, cur_target] :
-      stv::zip(current_version.split("."), target_version.split(".")))
+  const QStringList cur_parts = current_version.split(".");
+  const QStringList target_parts = target_version.split(".");
+  const int num_parts = std::max(cur_parts.size(), target_parts.size());
+  for(int i = 0; i < num_parts; i++)
   {
-    if(cur_sub.isEmpty() || cur_target.isEmpty())
-      continue;
-    if(cur_sub.toInt() > cur_target.toInt())
+    // Missing or empty components are treated as 0 so versions of differing length compare
+    // correctly (e.g. "1.2" vs "1.2.0").
+    const int cur_sub = i < cur_parts.size() && !cur_parts[i].isEmpty() ? cur_parts[i].toInt() : 0;
+    const int cur_target =
+      i < target_parts.size() && !target_parts[i].isEmpty() ? target_parts[i].toInt() : 0;
+    if(cur_sub < cur_target)
+      return true;
+    if(cur_sub > cur_target)
       return false;
   }
   return true;
@@ -1356,14 +2165,11 @@ bool MainWindow::versionIsLessOrEqual(QString current_version, QString target_ve
 void MainWindow::initRootLevelConditions()
 {
   root_level_conditions_.clear();
+  archive_root_anchors_.clear(); // fork #240
   if(app_info_.steam_app_id == -1)
     return;
 
-  sfs::path config_path =
-    sfs::path(is_a_flatpak_ ? "/app" : APP_INSTALL_PREFIX) / "share/limo/steam_app_configs";
-  // Overwrite for local build
-  if(!is_a_flatpak_ && sfs::exists("steam_app_configs"))
-    config_path = "steam_app_configs";
+  auto config_path = limoResourcePath("steam_app_configs");
   Log::debug("Config path: " + config_path.string());
   if(!sfs::exists(config_path))
   {
@@ -1401,9 +2207,20 @@ void MainWindow::initRootLevelConditions()
     return;
   }
 
+  // fork #240: archive root anchors (marker→prefix) re-root inconsistently-packed archives.
+  if(json.isMember(JSON_ARCHIVE_ANCHORS_KEY) && json[JSON_ARCHIVE_ANCHORS_KEY].isArray())
+  {
+    for(const auto& anchor : json[JSON_ARCHIVE_ANCHORS_KEY])
+    {
+      if(anchor.isMember("marker") && anchor.isMember("prefix"))
+        archive_root_anchors_.push_back(
+          { anchor["marker"].asString(), anchor["prefix"].asString() });
+    }
+  }
+
   if(!json.isMember(JSON_ROOT_LEVEL_KEY))
     return;
-  for(int i = 0; i < json[JSON_ROOT_LEVEL_KEY].size(); i++)
+  for(Json::ArrayIndex i = 0; i < json[JSON_ROOT_LEVEL_KEY].size(); i++)
   {
     try
     {
@@ -1437,7 +2254,7 @@ void MainWindow::onModAdded(QList<QUrl> paths)
     ImportModInfo info;
     info.app_id = currentApp();
     info.action_type = ImportModInfo::extract;
-    info.local_source = url.path().toStdString();
+    info.local_source = url.toLocalFile().toStdString();
     info.target_path = ui->info_sdir_label->text().toStdString();
     info.target_path /= temp_dir_.toStdString();
     mod_import_queue_.push(info);
@@ -1465,6 +2282,16 @@ void MainWindow::onGetModInfo(std::vector<ModInfo> mod_info)
 {
   updateModList(mod_info);
   mod_list_proxy_->updateRowCountLabel();
+
+  // fork #45: if we have a pending MO2 import and the new app is now selected,
+  // kick off the first mod installation.
+  if(!mo2_pending_mods_.empty() && mo2_pending_app_id_ >= 0 &&
+     currentApp() == mo2_pending_app_id_)
+  {
+    installNextMo2Mod();
+    return;
+  }
+
   if(!is_initialized_ && !mod_import_queue_.empty())
   {
     ImportModInfo info = mod_import_queue_.top();
@@ -1479,6 +2306,7 @@ void MainWindow::onGetModInfo(std::vector<ModInfo> mod_info)
 
 void MainWindow::onGetDeployerInfo(DeployerInfo depl_info)
 {
+  // fork #45: second pass — apply enabled/disabled states after MO2 import
   setWindowTitle(ui->app_selection_box->currentText() + " - Limo");
   ui->actionremove_from_deployer->setVisible(!depl_info.is_autonomous);
   ui->actionget_file_conflicts->setVisible(depl_info.supports_file_conflicts);
@@ -1516,11 +2344,11 @@ void MainWindow::onGetDeployerInfo(DeployerInfo depl_info)
     }
     else
     {
-      for(int i = 0; i < deployer_list_menu_->actions().size(); i++)
+      for(auto* action : actions)
       {
-        if(actions[i]->text().compare(name.c_str(), Qt::CaseInsensitive) > 0)
+        if(action->text().compare(name.c_str(), Qt::CaseInsensitive) > 0)
         {
-          deployer_list_menu_->insertAction(actions[i], deployer_mod_actions_.back());
+          deployer_list_menu_->insertAction(action, deployer_mod_actions_.back());
           action_inserted = true;
           break;
         }
@@ -1548,6 +2376,17 @@ void MainWindow::onGetDeployerInfo(DeployerInfo depl_info)
 
   updateDeployerList(depl_info);
   deployer_list_proxy_->setConflictGroups(depl_info.conflict_groups);
+  // Rebuild the mod-id -> conflicting-mod-ids map used to highlight conflicts on selection (#143).
+  mod_conflict_groups_.clear();
+  for(const auto& group : depl_info.conflict_groups)
+  {
+    for(int id : group)
+    {
+      std::set<int> others(group.begin(), group.end());
+      others.erase(id);
+      mod_conflict_groups_[id] = others;
+    }
+  }
   emit getAppInfo(currentApp());
 }
 
@@ -1575,6 +2414,7 @@ void MainWindow::onGetApplicationNames(QStringList names, QStringList icon_paths
   initUiWithoutApps(!names.isEmpty());
   if(names.isEmpty())
   {
+    app_combo_id_map_.clear();
     ui->info_name_label->setText("");
     ui->info_version_label->setText("");
     ui->info_sdir_label->setText("");
@@ -1587,30 +2427,87 @@ void MainWindow::onGetApplicationNames(QStringList names, QStringList icon_paths
     return;
   }
 
+  // Remember which real app_id was selected before rebuilding the combo.
+  const int prev_real_id = currentApp();
+
+  // Build a sorted or identity index mapping (display index -> real app ID).
+  // The sort only reorders how entries appear; the underlying IDs stay the same.
+  // Implements limo-app/limo#226.
+  const int n = names.size();
+  std::vector<int> order(n);
+  std::iota(order.begin(), order.end(), 0);
+  if(sort_apps_alphabetically_)
+  {
+    std::stable_sort(order.begin(), order.end(), [&names](int a, int b) {
+      return names[a].toLower() < names[b].toLower();
+    });
+  }
+  app_combo_id_map_.resize(n);
+  for(int display_idx = 0; display_idx < n; display_idx++)
+    app_combo_id_map_[display_idx] = order[display_idx];
+
   bool block = ui->app_selection_box->signalsBlocked();
   ui->app_selection_box->blockSignals(true);
-  int cur_index = currentApp();
   ui->app_selection_box->clear();
-  for(int i = 0; i < names.size(); i++)
+  for(int display_idx = 0; display_idx < n; display_idx++)
   {
-    if(icon_paths[i] == "")
-      ui->app_selection_box->addItem(names[i]);
+    const int real_id = order[display_idx];
+    if(icon_paths[real_id].isEmpty())
+      ui->app_selection_box->addItem(names[real_id]);
     else
-      ui->app_selection_box->addItem(QIcon(icon_paths[i]), names[i]);
-    ui->app_selection_box->setItemData(
-      ui->app_selection_box->count() - 1, icon_paths[i], Qt::UserRole);
+      ui->app_selection_box->addItem(QIcon(icon_paths[real_id]), names[real_id]);
+    ui->app_selection_box->setItemData(display_idx, icon_paths[real_id], Qt::UserRole);
   }
+
+  // Determine which display index to select.
   if(is_new)
-    ui->app_selection_box->setCurrentIndex(ui->app_selection_box->count() - 1);
-  else if(cur_index < ui->app_selection_box->count() && cur_index >= 0)
-    ui->app_selection_box->setCurrentIndex(cur_index);
-  if(!is_initialized_)
   {
-    const int app_index =
-      QSettings(QCoreApplication::applicationName()).value("current_app", 0).toInt();
-    if(ui->app_selection_box->count() > app_index && app_index >= 0)
-      ui->app_selection_box->setCurrentIndex(app_index);
+    // A new app was just added; it is at the last real index (n-1).
+    // Find its display position.
+    for(int display_idx = 0; display_idx < n; display_idx++)
+    {
+      if(app_combo_id_map_[display_idx] == n - 1)
+      {
+        ui->app_selection_box->setCurrentIndex(display_idx);
+        break;
+      }
+    }
   }
+  else if(!is_initialized_)
+  {
+    // On first load restore by the saved real app ID.
+    const int saved_id =
+      QSettings(QCoreApplication::applicationName()).value("current_app", 0).toInt();
+    bool found = false;
+    for(int display_idx = 0; display_idx < n; display_idx++)
+    {
+      if(app_combo_id_map_[display_idx] == saved_id)
+      {
+        ui->app_selection_box->setCurrentIndex(display_idx);
+        found = true;
+        break;
+      }
+    }
+    if(!found && n > 0)
+      ui->app_selection_box->setCurrentIndex(0);
+  }
+  else
+  {
+    // Normal refresh: keep the same real app selected.
+    bool found = false;
+    for(int display_idx = 0; display_idx < n; display_idx++)
+    {
+      if(app_combo_id_map_[display_idx] == prev_real_id)
+      {
+        ui->app_selection_box->setCurrentIndex(display_idx);
+        found = true;
+        break;
+      }
+    }
+    if(!found && n > 0)
+      ui->app_selection_box->setCurrentIndex(0);
+  }
+
   ui->app_selection_box->blockSignals(block);
 
   emit getDeployerNames(currentApp(), is_new);
@@ -1631,6 +2528,7 @@ void MainWindow::onGetDeployerNames(QStringList names, bool is_new)
     remove_deployer_action_->setEnabled(true);
     edit_deployer_action_->setEnabled(true);
     ui->actionbrowse_deployer_files->setEnabled(true);
+    ui->deployer_add_separator_button->setEnabled(true);
     ui->deploy_button->setEnabled(true);
     ui->undeploy_button->setEnabled(true);
   }
@@ -1655,7 +2553,6 @@ void MainWindow::onGetDeployerNames(QStringList names, bool is_new)
 void MainWindow::onModListContextMenu(QPoint pos)
 {
   auto idx = mod_list_proxy_->mapToSource(ui->mod_list->indexAt(pos));
-  pos.setY(pos.y() + ui->mod_list->verticalHeader()->sizeHint().height() + 6);
 
   if(idx.row() < 0)
     return;
@@ -1682,6 +2579,14 @@ void MainWindow::onModListContextMenu(QPoint pos)
     ui->actionReinstall_From_Local->setVisible(false);
     ui->actionCheck_For_Updates->setVisible(true);
     ui->actionSuppress_Update->setVisible(true);
+    edit_note_action_->setVisible(false);
+    pin_version_action_->setVisible(false);
+    unpin_version_action_->setVisible(false);
+    mod_rules_action_->setVisible(false);
+    ignore_updates_action_->setVisible(true);
+    ignore_updates_action_->setChecked(
+      !indices.empty() && indices.front().data(ModListModel::is_update_ignored_role).toBool());
+    export_archive_action_->setVisible(false);
   }
   else
   {
@@ -1709,6 +2614,14 @@ void MainWindow::onModListContextMenu(QPoint pos)
     ui->actionReinstall_From_Local->setVisible(!local_path.empty() &&
                                                std::filesystem::exists(local_path));
     ui->actionSuppress_Update->setVisible(idx.data(ModListModel::has_update_role).toBool());
+    edit_note_action_->setVisible(true);
+    mod_rules_action_->setVisible(true);
+    const bool is_pinned = idx.data(ModListModel::mod_pinned_role).toBool();
+    pin_version_action_->setVisible(!is_pinned);
+    unpin_version_action_->setVisible(is_pinned);
+    ignore_updates_action_->setVisible(true);
+    ignore_updates_action_->setChecked(idx.data(ModListModel::is_update_ignored_role).toBool());
+    export_archive_action_->setVisible(true);
   }
   mod_list_menu_->exec(ui->mod_list->mapToGlobal(pos));
 }
@@ -1726,6 +2639,24 @@ void MainWindow::onDeployerListContextMenu(QPoint pos)
       action->setVisible(false);
   }
 
+  // Game-specific tool actions: only show them for the matching deployer type.
+  const int depl = currentDeployer();
+  const std::string depl_type =
+    (depl >= 0 && depl < static_cast<int>(app_info_.deployer_types.size()))
+      ? app_info_.deployer_types[depl]
+      : std::string();
+  const bool is_tw3 = depl_type == DeployerFactory::WITCHER3DEPLOYER;
+  const bool is_cp = depl_type == DeployerFactory::CYBERPUNKDEPLOYER;
+  merge_tw3_scripts_action_->setVisible(is_tw3);
+  merge_tw3_config_action_->setVisible(is_tw3);
+  cyberpunk_setup_action_->setVisible(is_cp);
+  deploy_redmods_action_->setVisible(is_cp);
+  // fork #10: separator actions only apply when a separator row is selected.
+  const auto sep_index = deployer_list_proxy_->mapToSource(ui->deployer_list->indexAt(pos));
+  const bool is_separator = deployer_model_->isSeparator(sep_index);
+  rename_separator_action_->setVisible(is_separator);
+  delete_separator_action_->setVisible(is_separator);
+
   bool has_visible_actions = false;
   for(auto&& action : deployer_list_menu_->actions())
   {
@@ -1738,9 +2669,9 @@ void MainWindow::onDeployerListContextMenu(QPoint pos)
   if(!has_visible_actions)
     return;
   auto idx = ui->deployer_list->indexAt(pos);
-  pos.setY(pos.y() + ui->deployer_list->horizontalHeader()->sizeHint().height());
-  pos.setX(pos.x() + ui->deployer_list->verticalHeader()->sizeHint().width());
-  if(idx.row() >= 0)
+  // Show the context menu if a row is selected, or if the deployer list has at least one entry
+  // (so "Export Mod List" is still accessible when clicking empty space) (fork #7).
+  if(idx.row() >= 0 || deployer_model_->rowCount() > 0)
     deployer_list_menu_->exec(ui->deployer_list->mapToGlobal(pos));
 }
 
@@ -1766,6 +2697,15 @@ void MainWindow::onCompletedOperations(QString message)
 
 void MainWindow::onGetFileConflicts(std::vector<ConflictInfo> conflicts)
 {
+  if(conflict_detail_mod_id_ >= 0)
+  {
+    const int mod_id = conflict_detail_mod_id_;
+    const QString mod_name = conflict_detail_mod_name_;
+    conflict_detail_mod_id_ = -1;
+    ConflictDetailDialog dialog(mod_id, mod_name, conflicts, this);
+    dialog.exec();
+    return;
+  }
   if(deployer_model_->rowCount() == 0)
     return;
   auto index = deployer_list_proxy_->mapToSource(ui->deployer_list->currentIndex());
@@ -1901,6 +2841,10 @@ void MainWindow::onGetAppInfo(AppInfo app_info)
   ui->info_tool_list->setCellWidget(ui->info_tool_list->rowCount() - 1, 0, button);
   ignore_tool_changes_ = false;
 
+  // fork #24: keep the save-game manager pointed at the current app, suggesting its staging dir.
+  if(save_manager_widget_)
+    save_manager_widget_->setAppContext(currentApp(), app_info.staging_dir.c_str());
+
   initRootLevelConditions();
 }
 
@@ -1924,12 +2868,10 @@ void MainWindow::onGetModConflicts(std::unordered_set<int> conflicts)
   ui->reset_filter_button->setHidden(false);
 }
 
-void MainWindow::onModMoved(int from, int to)
+void MainWindow::onModMoved()
 {
-  if(from == to)
-    return;
   deployer_list_slider_pos_ = ui->deployer_list->verticalScrollBar()->sliderPosition();
-  emit changeLoadorder(currentApp(), currentDeployer(), from, to);
+  emit commitChanges(currentApp(), currentDeployer());
   emit getDeployerInfo(currentApp(), currentDeployer());
 }
 
@@ -2008,6 +2950,7 @@ void MainWindow::onModAddedToGroup(int mod_id, int target_id)
 void MainWindow::onAddModAborted(QString temp_dir)
 {
   Log::info("Mod installation aborted");
+  import_active_ = false;
   bool abort = true;
   if(!mod_import_queue_.empty())
   {
@@ -2039,8 +2982,6 @@ void MainWindow::onAddModAborted(QString temp_dir)
     ui->deployer_list->setAcceptDrops(true);
     setBusyStatus(false);
   }
-  else
-    importMod();
   try
   {
     if(std::filesystem::exists(temp_dir.toStdString()))
@@ -2050,20 +2991,23 @@ void MainWindow::onAddModAborted(QString temp_dir)
   {
     Log::error("Filesystem error: Failed to delete temporary extraction directory.");
   }
+  if(!abort)
+    importMod();
 }
 
 void MainWindow::onModMovedTo(int from, int to)
 {
-  emit changeLoadorder(currentApp(), currentDeployer(), from, to);
-  emit getDeployerInfo(currentApp(), currentDeployer());
+  const auto index = deployer_list_proxy_->mapToSource(ui->deployer_list->currentIndex());
+  if(index.isValid() && index.row() == from)
+    deployer_model_->moveRow(index.parent(), from, index.parent(), to > from ? to + 1 : to);
 }
 
 void MainWindow::onExtractionComplete(ImportModInfo info)
 {
   setBusyStatus(false);
-  mod_import_queue_.pop();
-  if(!info.last_action_was_successful)
+  if(!info.last_action_was_successful || info.app_id != currentApp())
   {
+    import_active_ = false;
     if(!mod_import_queue_.empty())
       importMod();
     setStatusMessage("Import failed", 3000);
@@ -2089,15 +3033,26 @@ void MainWindow::onExtractionComplete(ImportModInfo info)
                                                      app_info_.deployer_is_case_invariant,
                                                      ui->info_version_label->text(),
                                                      info,
-                                                     root_level_conditions_);
+                                                     root_level_conditions_,
+                                                     archive_root_anchors_);
   if(was_successful)
   {
+    // Default the install options from the game's preset (e.g. drop-in archive games
+    // default to "no extract" so their .zip mods deploy whole). #230.
+    add_mod_dialog_->setDefaultInstallFlags(
+      AddAppDialog::presetInstallFlags(std::to_string(app_info_.steam_app_id)));
     setBusyStatus(true, false);
     add_mod_dialog_->show();
   }
   else
+  {
     onReceiveError("Error",
                    ("Failed to import mod from \"" + info.local_source.string() + "\"").c_str());
+    import_active_ = false;
+    setBusyStatus(false);
+    if(!mod_import_queue_.empty())
+      importMod();
+  }
 }
 
 void MainWindow::onSettingsDialogComplete()
@@ -2141,7 +3096,7 @@ void MainWindow::onBackupTargetAdded(int app_id,
 void MainWindow::onBackupListContextMenu(QPoint pos)
 {
   auto idx = ui->backup_list->indexAt(pos);
-  pos.setY(pos.y() + ui->backup_list->verticalHeader()->sizeHint().height() + 6);
+  // pos.setY(pos.y() + ui->backup_list->verticalHeader()->sizeHint().height() + 6);
   if(idx.row() >= 0 && idx.row() < backup_list_model_->rowCount() - 1)
   {
     const QString target_name = idx.data(BackupListModel::target_name_role).toString();
@@ -2190,7 +3145,6 @@ void MainWindow::resizeModListColumns()
 
 void MainWindow::resizeDeployerListColumns()
 {
-  ui->deployer_list->setColumnWidth(DeployerListModel::status_col, 60);
   ui->deployer_list->resizeColumnToContents(DeployerListModel::name_col);
   ui->deployer_list->resizeColumnToContents(DeployerListModel::id_col);
 }
@@ -2206,7 +3160,7 @@ void MainWindow::setupProgressBar()
   layout->insertSpacing(0, 375);
   layout->addWidget(progress_bar_);
   layout->setSpacing(0);
-  layout->setMargin(0);
+  layout->setContentsMargins(0, 0, 0, 0);
   layout->setAlignment(Qt::AlignCenter);
   container->setLayout(layout);
   container->setMaximumHeight(15);
@@ -2269,12 +3223,283 @@ void MainWindow::on_deploy_button_clicked()
     emit getExternalChanges(currentApp(), currentDeployer(), true);
 }
 
+void MainWindow::on_deployer_add_separator_button_clicked()
+{
+  deployer_model_->addSeparator();
+  emit commitChanges(currentApp(), currentDeployer());
+  emit getDeployerInfo(currentApp(), currentDeployer());
+}
 
 void MainWindow::onAddAppButtonClicked()
 {
   add_app_dialog_->setAddMode();
+  emit getSteamAppIds(); // fork #236: refresh dedupe set for "Add all supported"
   setBusyStatus(true, false);
   add_app_dialog_->show();
+}
+
+void MainWindow::onScanForGamesClicked()
+{
+  add_app_dialog_->setAddMode();
+  emit getSteamAppIds(); // fork #236: refresh dedupe set for "Add all supported"
+  setBusyStatus(true, false);
+  add_app_dialog_->show();
+  // Jump straight into the Steam import scan, which lists installed games and flags the
+  // ones Limo has a preset for.
+  add_app_dialog_->openSteamImport();
+}
+
+void MainWindow::onGetSteamAppIds(QList<int> ids)
+{
+  existing_steam_app_ids_ = QSet<int>(ids.begin(), ids.end());
+  if(add_app_dialog_)
+    add_app_dialog_->setExistingSteamAppIds(existing_steam_app_ids_);
+}
+
+void MainWindow::onShowcasePresetClicked(const QString& app_id)
+{
+  add_app_dialog_->setAddMode();
+  add_app_dialog_->selectPreset(app_id);
+  setBusyStatus(true, false);
+  add_app_dialog_->show();
+}
+
+void MainWindow::onImportModFromUrl()
+{
+  if(currentApp() < 0)
+  {
+    QMessageBox::information(
+      this,
+      tr("No application selected"),
+      tr("Add or select an application first, then import a mod into it."));
+    return;
+  }
+  const QSettings url_settings(QCoreApplication::applicationName());
+  const bool allow_modhub = url_settings.value("experimental_modhub_import", false).toBool();
+  // issue #239: optional GitHub token to lift the importer's anonymous API rate limit.
+  const std::string github_token =
+    url_settings.value("github_token", "").toString().trimmed().toStdString();
+
+  bool ok = false;
+  const QString url =
+    QInputDialog::getText(
+      this,
+      tr("Import Mod from URL"),
+      tr("Paste a GitHub release/repository URL, or a Farming Simulator ModHub mod-page URL.\n"
+         "(ModHub link import is experimental and must be enabled under Settings → NexusMods.)"),
+      QLineEdit::Normal,
+      QString(),
+      &ok)
+      .trimmed();
+  if(!ok || url.isEmpty())
+    return;
+
+  // Resolving fetches one page/release; brief and gentle (no crawling). The download itself
+  // runs on the worker thread via the normal import queue.
+  QApplication::setOverrideCursor(Qt::WaitCursor);
+  const remote::ResolvedLink resolved =
+    remote::LinkImporter::resolve(url.toStdString(), allow_modhub, github_token);
+  QApplication::restoreOverrideCursor();
+
+  if(!resolved.ok)
+  {
+    QMessageBox::warning(
+      this, tr("Could not import from URL"), QString::fromStdString(resolved.error));
+    return;
+  }
+
+  ImportModInfo import_info;
+  import_info.app_id = currentApp();
+  import_info.action_type = ImportModInfo::download;
+  import_info.remote_type = ImportModInfo::local;
+  import_info.remote_source = url.toStdString();
+  import_info.remote_download_url = resolved.download_url;
+  import_info.remote_file_name = resolved.file_name;
+  import_info.download_user_agent = resolved.user_agent;
+  import_info.download_referer = resolved.referer;
+  if(!resolved.mod_name.empty())
+    import_info.name_overwrite = resolved.mod_name;
+  if(!resolved.version.empty())
+  {
+    import_info.remote_file_version = resolved.version;
+    import_info.version_overwrite = resolved.version;
+  }
+
+  const bool was_empty = mod_import_queue_.empty();
+  mod_import_queue_.push(import_info);
+  setStatusMessage(
+    tr("Queued download: %1").arg(QString::fromStdString(resolved.file_name)));
+  if(was_empty)
+    importMod();
+}
+
+void MainWindow::onShowModpacks()
+{
+  if(currentApp() < 0)
+  {
+    QMessageBox::information(
+      this,
+      tr("No application selected"),
+      tr("Add or select an application first, then manage its modpacks."));
+    return;
+  }
+  if(!modpacks_dialog_)
+  {
+    modpacks_dialog_ = std::make_unique<ModpacksDialog>(this);
+    connect(
+      modpacks_dialog_.get(), &ModpacksDialog::packToggled, this, &MainWindow::onPackToggled);
+    connect(modpacks_dialog_.get(),
+            &ModpacksDialog::newPackRequested,
+            this,
+            &MainWindow::onNewPackRequested);
+    connect(modpacks_dialog_.get(),
+            &ModpacksDialog::renamePackRequested,
+            this,
+            &MainWindow::onRenamePackRequested);
+    connect(modpacks_dialog_.get(),
+            &ModpacksDialog::removePackRequested,
+            this,
+            &MainWindow::onRemovePackRequested);
+    connect(modpacks_dialog_.get(),
+            &ModpacksDialog::setPackNotesRequested,
+            this,
+            &MainWindow::onSetPackNotesRequested);
+    connect(modpacks_dialog_.get(),
+            &ModpacksDialog::setPackModsRequested,
+            this,
+            &MainWindow::onSetPackModsRequested);
+  }
+  emit getPackInfo(currentApp());
+  modpacks_dialog_->show();
+  modpacks_dialog_->raise();
+  modpacks_dialog_->activateWindow();
+}
+
+void MainWindow::onGetPackInfo(QString json)
+{
+  if(modpacks_dialog_)
+    modpacks_dialog_->setPackData(json);
+}
+
+void MainWindow::onPackToggled(QString pack_name, bool active)
+{
+  if(currentApp() < 0)
+    return;
+  emit setPackActive(currentApp(), pack_name, active);
+  // Refresh both panels so the recomputed (union) enabled set is reflected. These are queued
+  // to the worker thread after setPackActive, so they observe the updated state.
+  emit getDeployerInfo(currentApp(), currentDeployer());
+  emit getModInfo(currentApp());
+}
+
+void MainWindow::onNewPackRequested(QString pack_name)
+{
+  if(currentApp() < 0)
+    return;
+  emit addPack(currentApp(), pack_name, QString());
+  // Re-request the pack list so the new (empty) pack appears in the dialog.
+  emit getPackInfo(currentApp());
+}
+
+void MainWindow::onRenamePackRequested(QString old_name, QString new_name)
+{
+  if(currentApp() < 0)
+    return;
+  emit renamePack(currentApp(), old_name, new_name);
+  emit getPackInfo(currentApp());
+}
+
+void MainWindow::onRemovePackRequested(QString pack_name)
+{
+  if(currentApp() < 0)
+    return;
+  emit removePack(currentApp(), pack_name);
+  emit getPackInfo(currentApp());
+  // Removing an active pack recomputes the enabled set/order; refresh the mod views.
+  emit getDeployerInfo(currentApp(), currentDeployer());
+  emit getModInfo(currentApp());
+}
+
+void MainWindow::onSetPackNotesRequested(QString pack_name, QString notes)
+{
+  if(currentApp() < 0)
+    return;
+  emit setPackNotes(currentApp(), pack_name, notes);
+  emit getPackInfo(currentApp());
+}
+
+void MainWindow::onSetPackModsRequested(QString pack_name, QList<int> mod_ids)
+{
+  if(currentApp() < 0)
+    return;
+  emit setPackMods(currentApp(), pack_name, mod_ids);
+  emit getPackInfo(currentApp());
+  // Membership/order changes to an active pack affect the deployed set; refresh the views.
+  emit getDeployerInfo(currentApp(), currentDeployer());
+  emit getModInfo(currentApp());
+}
+
+void MainWindow::onDuplicateProfileButtonClicked()
+{
+  if(currentApp() < 0)
+    return;
+  const int source = ui->profile_selection_box->currentIndex();
+  if(source < 0)
+    return;
+  EditProfileInfo info;
+  info.name = ui->profile_selection_box->currentText().toStdString() + " (copy)";
+  info.app_version = "";
+  info.source = source;
+  // Reuse the standard add-profile path (emits addProfile + refreshes the profile list).
+  onProfileAdded(currentApp(), info);
+}
+
+void MainWindow::onShowFsServerMods()
+{
+  if(currentApp() < 0)
+  {
+    QMessageBox::information(
+      this,
+      tr("No application selected"),
+      tr("Add or select a Farming Simulator application first, then sync its server mods."));
+    return;
+  }
+  if(!fs_server_mods_dialog_)
+  {
+    fs_server_mods_dialog_ = std::make_unique<FsServerModsDialog>(this);
+    connect(fs_server_mods_dialog_.get(),
+            &FsServerModsDialog::downloadRequested,
+            this,
+            &MainWindow::onFsServerDownloadRequested);
+  }
+  fs_server_mods_dialog_->show();
+  fs_server_mods_dialog_->raise();
+  fs_server_mods_dialog_->activateWindow();
+}
+
+void MainWindow::onFsServerDownloadRequested(QList<QStringList> mods)
+{
+  if(currentApp() < 0 || mods.isEmpty())
+    return;
+  const bool was_empty = mod_import_queue_.empty();
+  for(const QStringList& mod : mods)
+  {
+    if(mod.size() < 2)
+      continue;
+    ImportModInfo info;
+    info.app_id = currentApp();
+    info.action_type = ImportModInfo::download;
+    info.remote_type = ImportModInfo::local;
+    info.remote_source = mod[1].toStdString();
+    info.remote_download_url = mod[1].toStdString();
+    info.remote_file_name = mod[0].toStdString();
+    // Use the archive's stem (without the .zip extension) as the displayed mod name.
+    info.name_overwrite = std::filesystem::path(mod[0].toStdString()).stem().string();
+    mod_import_queue_.push(info);
+  }
+  setStatusMessage(tr("Queued %1 server mod download(s).").arg(mods.size()));
+  if(was_empty && !mod_import_queue_.empty())
+    importMod();
 }
 
 
@@ -2431,7 +3656,9 @@ void MainWindow::on_actionremove_from_deployer_triggered()
   setBusyStatus(true);
   emit removeModFromDeployer(currentApp(),
                              currentDeployer(),
-                             deployer_model_->data(index, ModListModel::mod_id_role).toInt());
+                             index.internalPointer());
+                             // deployer_model_->data(index, ModListModel::mod_id_role).toInt());
+  // emit deployer_list_proxy_->dataChanged(index, index);
   emit getDeployerInfo(currentApp(), currentDeployer());
 }
 
@@ -2455,7 +3682,8 @@ void MainWindow::onEditDeployerPressed()
 
 void MainWindow::onAddToolClicked()
 {
-  add_tool_dialog_->setAddMode(currentApp());
+  // Pass the current app's Steam App ID so the dialog can default the field (limo-app/limo#69).
+  add_tool_dialog_->setAddMode(currentApp(), app_info_.steam_app_id);
   add_tool_dialog_->exec();
 }
 
@@ -2466,6 +3694,11 @@ void MainWindow::onLaunchAppButtonClicked()
   if(command.isEmpty())
   {
     Log::error(("Command for application '" + name + "' is empty").toStdString());
+    QMessageBox::warning(
+      this,
+      "No launch command configured",
+      "No launch command is configured for application '" + name +
+        "'.\n\nUse the edit button to set a command before launching.");
     return;
   }
   runConcurrent(command, name, "Application");
@@ -2526,10 +3759,12 @@ void MainWindow::on_actionmove_mod_triggered()
   if(deployer_model_->rowCount() == 0)
     return;
   auto index = deployer_list_proxy_->mapToSource(ui->deployer_list->currentIndex());
+  if(!index.isValid())
+    return;
   MoveModDialog dialog =
     MoveModDialog(deployer_model_->data(index, ModListModel::mod_name_role).toString(),
                   index.row(),
-                  deployer_model_->rowCount());
+                  deployer_model_->rowCount(index.parent()));
   connect(&dialog, &MoveModDialog::modMovedTo, this, &MainWindow::onModMovedTo);
   dialog.exec();
 }
@@ -2537,6 +3772,216 @@ void MainWindow::on_actionmove_mod_triggered()
 void MainWindow::onEditDeployerMenuClicked()
 {
   showEditDeployerDialog(currentDeployer());
+}
+
+// fork #53: run deployment integrity verification for the current deployer and show the result.
+void MainWindow::onVerifyDeployerMenuClicked()
+{
+  const int deployer = currentDeployer();
+  if(deployer < 0 || deployer >= static_cast<int>(deployer_source_paths_.size()) ||
+     deployer >= static_cast<int>(deployer_target_paths_.size()))
+    return;
+
+  const int name_col = getColumnIndex(ui->info_deployer_list, "Name");
+  const int mode_col = getColumnIndex(ui->info_deployer_list, "Mode");
+  if(name_col < 0 || mode_col < 0)
+  {
+    Log::error("Could not determine deployer list columns");
+    return;
+  }
+  QTableWidgetItem* name_item = ui->info_deployer_list->item(deployer, name_col);
+  QTableWidgetItem* mode_item = ui->info_deployer_list->item(deployer, mode_col);
+  if(!name_item || !mode_item)
+  {
+    Log::error("Could not read deployer list cell");
+    return;
+  }
+  const QString name = name_item->text();
+  const QString deploy_mode_string = mode_item->text();
+  Deployer::DeployMode deploy_mode = Deployer::hard_link;
+  if(deploy_mode_string == deploy_mode_sym_link)
+    deploy_mode = Deployer::sym_link;
+  else if(deploy_mode_string == deploy_mode_copy)
+    deploy_mode = Deployer::copy;
+
+  // verifyDeployment is read-only (no disk writes), so it is safe to run on a transient Deployer
+  // built from the displayed source/target paths and deploy mode.
+  try
+  {
+    Deployer verifier(deployer_source_paths_[deployer].toStdString(),
+                      deployer_target_paths_[deployer].toStdString(),
+                      name.toStdString(),
+                      deploy_mode);
+    const Deployer::VerificationResult result = verifier.verifyDeployment();
+    DeployVerifyDialog dialog(name, result, this);
+    dialog.exec();
+  }
+  catch(const std::exception& error)
+  {
+    onReceiveError("Error", QString("Could not verify deployment: ") + error.what());
+  }
+}
+
+// fork #11: show the deployed file tree with per-file mod origin for the current deployer.
+// Mirrors onVerifyDeployerMenuClicked: builds a transient Deployer from the displayed
+// source/target paths and deploy mode. getDeployedFileOrigins performs no disk writes.
+void MainWindow::onDeployedFilesTreeMenuClicked()
+{
+  const int deployer = currentDeployer();
+  if(deployer < 0 || deployer >= static_cast<int>(deployer_source_paths_.size()) ||
+     deployer >= static_cast<int>(deployer_target_paths_.size()))
+    return;
+
+  const int name_col = getColumnIndex(ui->info_deployer_list, "Name");
+  const int mode_col = getColumnIndex(ui->info_deployer_list, "Mode");
+  if(name_col < 0 || mode_col < 0)
+  {
+    Log::error("Could not determine deployer list columns");
+    return;
+  }
+  QTableWidgetItem* name_item = ui->info_deployer_list->item(deployer, name_col);
+  QTableWidgetItem* mode_item = ui->info_deployer_list->item(deployer, mode_col);
+  if(!name_item || !mode_item)
+  {
+    Log::error("Could not read deployer list cell");
+    return;
+  }
+  const QString name = name_item->text();
+  const QString deploy_mode_string = mode_item->text();
+  Deployer::DeployMode deploy_mode = Deployer::hard_link;
+  if(deploy_mode_string == deploy_mode_sym_link)
+    deploy_mode = Deployer::sym_link;
+  else if(deploy_mode_string == deploy_mode_copy)
+    deploy_mode = Deployer::copy;
+
+  // Build an id -> name map from the currently displayed deployer mod list so the tree can show
+  // human readable origins. Falls back to the bare id when no name is available.
+  std::map<int, QString> mod_names;
+  for(int row = 0; row < deployer_model_->rowCount(); row++)
+  {
+    const QVariant id_value = deployer_model_->data(
+      deployer_model_->index(row, DeployerListModel::id_col, QModelIndex()));
+    bool ok = false;
+    const int id = id_value.toInt(&ok);
+    if(!ok)
+      continue;
+    mod_names[id] = deployer_model_
+                      ->data(deployer_model_->index(row, DeployerListModel::name_col, QModelIndex()))
+                      .toString();
+  }
+
+  try
+  {
+    Deployer reader(deployer_source_paths_[deployer].toStdString(),
+                    deployer_target_paths_[deployer].toStdString(),
+                    name.toStdString(),
+                    deploy_mode);
+    const std::vector<Deployer::FileOrigin> origins = reader.getDeployedFileOrigins(true);
+    DeployedFilesTreeDialog dialog(name, origins, mod_names, this);
+    dialog.exec();
+  }
+  catch(const std::exception& error)
+  {
+    onReceiveError("Error", QString("Could not list deployed files: ") + error.what());
+  }
+}
+
+// fork #50: run a read-only health check for the current deployer and show the aggregated problems.
+// Mirrors onVerifyDeployerMenuClicked: builds a transient Deployer from the displayed
+// source/target paths and deploy mode. runHealthCheck performs no disk writes.
+void MainWindow::onHealthCheckDeployerMenuClicked()
+{
+  const int deployer = currentDeployer();
+  if(deployer < 0 || deployer >= static_cast<int>(deployer_source_paths_.size()) ||
+     deployer >= static_cast<int>(deployer_target_paths_.size()))
+    return;
+
+  const int name_col = getColumnIndex(ui->info_deployer_list, "Name");
+  const int mode_col = getColumnIndex(ui->info_deployer_list, "Mode");
+  if(name_col < 0 || mode_col < 0)
+  {
+    Log::error("Could not determine deployer list columns");
+    return;
+  }
+  QTableWidgetItem* name_item = ui->info_deployer_list->item(deployer, name_col);
+  QTableWidgetItem* mode_item = ui->info_deployer_list->item(deployer, mode_col);
+  if(!name_item || !mode_item)
+  {
+    Log::error("Could not read deployer list cell");
+    return;
+  }
+  const QString name = name_item->text();
+  const QString deploy_mode_string = mode_item->text();
+  Deployer::DeployMode deploy_mode = Deployer::hard_link;
+  if(deploy_mode_string == deploy_mode_sym_link)
+    deploy_mode = Deployer::sym_link;
+  else if(deploy_mode_string == deploy_mode_copy)
+    deploy_mode = Deployer::copy;
+
+  try
+  {
+    Deployer checker(deployer_source_paths_[deployer].toStdString(),
+                     deployer_target_paths_[deployer].toStdString(),
+                     name.toStdString(),
+                     deploy_mode);
+    const Deployer::HealthCheckResult result = checker.runHealthCheck();
+    HealthCheckDialog dialog(result, this);
+    dialog.exec();
+  }
+  catch(const std::exception& error)
+  {
+    onReceiveError("Error", QString("Could not run health check: ") + error.what());
+  }
+}
+
+// fork #31: opens the LOOT user-metadata editor for the current LOOT deployer.
+// The actual deployers live on a worker thread (ApplicationManager) and the GUI
+// thread has no access to their source/target paths, so we ask the user for the
+// two directories the LootDeployer needs: the plugin source directory and the
+// target directory that holds plugins.txt/loadorder.txt and userlist.yaml.
+#ifdef LIMO_WITH_LOOT
+void MainWindow::onEditLootUserlistMenuClicked()
+{
+  const QString source_dir = QFileDialog::getExistingDirectory(
+    this, "Select the LOOT deployer's plugin source directory");
+  if(source_dir.isEmpty())
+    return;
+  const QString dest_dir = QFileDialog::getExistingDirectory(
+    this, "Select the LOOT deployer's target directory (contains userlist.yaml)");
+  if(dest_dir.isEmpty())
+    return;
+  try
+  {
+    LootUserlistDialog dialog(source_dir.toStdString(), dest_dir.toStdString(), this);
+    dialog.exec();
+  }
+  catch(const std::exception& e)
+  {
+    QMessageBox::critical(
+      this, "Error", QString("Could not open the LOOT user metadata editor:\n") + e.what());
+  }
+}
+#endif
+
+// fork #149
+void MainWindow::onBisectDeployerMenuClicked()
+{
+  std::vector<LoadOrderBisectDialog::Entry> entries;
+  const int rows = deployer_model_->rowCount();
+  entries.reserve(rows);
+  for(int row = 0; row < rows; row++)
+  {
+    const QModelIndex idx =
+      deployer_model_->index(row, DeployerListModel::name_col, QModelIndex());
+    const QString name = deployer_model_->data(idx, Qt::DisplayRole).toString();
+    const bool enabled =
+      deployer_model_->data(idx, DeployerListModel::mod_status_role).toBool();
+    entries.push_back({ name.toStdString(), enabled });
+  }
+  auto* dialog = new LoadOrderBisectDialog(this);
+  dialog->setAttribute(Qt::WA_DeleteOnClose);
+  dialog->setEntries(entries);
+  dialog->show();
 }
 
 void MainWindow::on_profile_selection_box_currentIndexChanged(int index)
@@ -2657,8 +4102,17 @@ void MainWindow::on_actionbrowse_mod_files_triggered()
   }
   else
     return;
-  QDesktopServices::openUrl(
-    QUrl::fromLocalFile(ui->info_sdir_label->text() + "/" + QString::number(mod_id)));
+  const QString path = ui->info_sdir_label->text() + "/" + QString::number(mod_id);
+  if(!sfs::exists(path.toStdString()))
+  {
+    Log::error(("Could not browse files: '" + path + "' does not exist").toStdString());
+    return;
+  }
+  if(!QDesktopServices::openUrl(QUrl::fromLocalFile(path)))
+    Log::error(("Could not open '" + path +
+                "' in a file manager. Check that a file manager is installed and (on Flatpak) that "
+                "Limo is allowed to open files.")
+                 .toStdString());
 }
 
 void MainWindow::on_actionbrowse_deployer_files_triggered()
@@ -2901,9 +4355,16 @@ void MainWindow::updateProgress(float progress)
     const long msecs_elapsed =
       std::chrono::duration_cast<std::chrono::milliseconds>(now - last_progress_update_time_)
         .count();
-    const int remaining_sec =
-      (static_cast<double>(msecs_elapsed) * static_cast<double>((1.0 - progress) / progress)) /
-      1000.0;
+    const double clamped_progress = std::clamp(static_cast<double>(progress), 0.0, 1.0);
+    int remaining_sec = 0;
+    if(clamped_progress > 0.0)
+    {
+      const double eta_sec =
+        (static_cast<double>(msecs_elapsed) * ((1.0 - clamped_progress) / clamped_progress)) /
+        1000.0;
+      // Clamp to a sane range to avoid nonsensical ETAs on non-monotonic progress.
+      remaining_sec = static_cast<int>(std::clamp(eta_sec, 0.0, 359999.0));
+    }
     const int hours = remaining_sec / 3600;
     const int minutes = (remaining_sec / 60) % 60;
     const int seconds = remaining_sec % 60;
@@ -3113,6 +4574,83 @@ void MainWindow::on_actionEdit_Tags_for_mods_triggered()
   manage_mod_tags_dialog_->show();
 }
 
+void MainWindow::setBulkModStatus(bool status)
+{
+  if(ui->app_selection_box->count() == 0 || ui->deployer_selection_box->count() == 0)
+    return;
+
+  const auto indices = ui->mod_list->getSelectedRowIndices();
+  if(indices.empty())
+    return;
+
+  const int app_id = currentApp();
+  for(const auto& index : indices)
+  {
+    const int mod_id = index.data(ModListModel::mod_id_role).toInt();
+    const auto deployer_ids =
+      index.data(ModListModel::deployer_ids_role).value<std::vector<int>>();
+    for(int deployer : deployer_ids)
+      emit setModStatus(app_id, deployer, mod_id, status);
+  }
+  emit getDeployerInfo(app_id, currentDeployer());
+}
+
+void MainWindow::onBulkEnable()
+{
+  setBulkModStatus(true);
+}
+
+void MainWindow::onBulkDisable()
+{
+  setBulkModStatus(false);
+}
+
+void MainWindow::onBulkAddTag()
+{
+  if(ui->app_selection_box->count() == 0 || ui->deployer_selection_box->count() == 0)
+    return;
+
+  const auto mod_ids = ui->mod_list->getSelectedModIds();
+  if(mod_ids.empty())
+    return;
+
+  bool ok = false;
+  const QString tag =
+    QInputDialog::getText(this, "Add Tag", "Tag name:", QLineEdit::Normal, "", &ok);
+  if(!ok || tag.isEmpty())
+    return;
+
+  emit addTagsToMods(currentApp(), QStringList{ tag }, mod_ids);
+  emit getDeployerInfo(currentApp(), currentDeployer());
+}
+
+void MainWindow::onBulkRemoveTag()
+{
+  if(ui->app_selection_box->count() == 0 || ui->deployer_selection_box->count() == 0)
+    return;
+
+  const auto mod_ids = ui->mod_list->getSelectedModIds();
+  if(mod_ids.empty())
+    return;
+
+  QStringList existing_tags;
+  for(const auto& [name, _] : num_mods_per_manual_tag_)
+    existing_tags.append(name.c_str());
+
+  bool ok = false;
+  QString tag;
+  if(existing_tags.empty())
+    tag = QInputDialog::getText(this, "Remove Tag", "Tag name:", QLineEdit::Normal, "", &ok);
+  else
+    tag = QInputDialog::getItem(
+      this, "Remove Tag", "Tag name:", existing_tags, 0, true, &ok);
+  if(!ok || tag.isEmpty())
+    return;
+
+  emit removeTagsFromMods(currentApp(), QStringList{ tag }, mod_ids);
+  emit getDeployerInfo(currentApp(), currentDeployer());
+}
+
 void MainWindow::onModManualTagFilterChanged(QString tag, int state)
 {
   if(state == Qt::Unchecked)
@@ -3190,6 +4728,718 @@ void MainWindow::onModSourcesEdited(int app_id,
     emit getModInfo(app_id);
 }
 
+void MainWindow::onEditModNote()
+{
+  const auto index = mod_list_proxy_->mapToSource(ui->mod_list->selectionModel()->currentIndex());
+  if(!index.isValid())
+    return;
+  const int mod_id = mod_list_model_->data(index, ModListModel::mod_id_role).toInt();
+  const QString mod_name = index.data(ModListModel::mod_name_role).toString();
+  const QString current_note = index.data(ModListModel::mod_note_role).toString();
+  bool ok = false;
+  const QString note = QInputDialog::getMultiLineText(
+    this, "Edit note for \"" + mod_name + "\"", "Note:", current_note, &ok);
+  if(!ok)
+    return;
+  emit setModNote(currentApp(), mod_id, note);
+  emit getModInfo(currentApp());
+}
+
+void MainWindow::onPinModVersion()
+{
+  const auto index = mod_list_proxy_->mapToSource(ui->mod_list->selectionModel()->currentIndex());
+  if(!index.isValid())
+    return;
+  const int mod_id = mod_list_model_->data(index, ModListModel::mod_id_role).toInt();
+  emit setModPinned(currentApp(), mod_id, true);
+  emit getModInfo(currentApp());
+}
+
+void MainWindow::onUnpinModVersion()
+{
+  const auto index = mod_list_proxy_->mapToSource(ui->mod_list->selectionModel()->currentIndex());
+  if(!index.isValid())
+    return;
+  const int mod_id = mod_list_model_->data(index, ModListModel::mod_id_role).toInt();
+  emit setModPinned(currentApp(), mod_id, false);
+  emit getModInfo(currentApp());
+}
+
+void MainWindow::onSetModColor()
+{
+  // fork #199: apply a chosen colour to every selected mod (falls back to the current row).
+  auto mod_ids = ui->mod_list->getSelectedModIds();
+  if(mod_ids.empty())
+  {
+    const auto index =
+      mod_list_proxy_->mapToSource(ui->mod_list->selectionModel()->currentIndex());
+    if(!index.isValid())
+      return;
+    mod_ids.push_back(mod_list_model_->data(index, ModListModel::mod_id_role).toInt());
+  }
+  const QColor color = QColorDialog::getColor(Qt::white, this, "Select highlight colour");
+  if(!color.isValid())
+    return;
+  for(int mod_id : mod_ids)
+    emit setModColor(currentApp(), mod_id, color.name());
+  emit getModInfo(currentApp());
+}
+
+void MainWindow::onClearModColor()
+{
+  // fork #199: clear the colour of every selected mod (falls back to the current row).
+  auto mod_ids = ui->mod_list->getSelectedModIds();
+  if(mod_ids.empty())
+  {
+    const auto index =
+      mod_list_proxy_->mapToSource(ui->mod_list->selectionModel()->currentIndex());
+    if(!index.isValid())
+      return;
+    mod_ids.push_back(mod_list_model_->data(index, ModListModel::mod_id_role).toInt());
+  }
+  for(int mod_id : mod_ids)
+    emit setModColor(currentApp(), mod_id, "");
+  emit getModInfo(currentApp());
+}
+
+void MainWindow::onEditModConfig()
+{
+  // fork #200: open the per-mod config editor on the selected mod's staging directory.
+  const auto index = mod_list_proxy_->mapToSource(ui->mod_list->selectionModel()->currentIndex());
+  if(!index.isValid())
+    return;
+  const int mod_id = mod_list_model_->data(index, ModListModel::mod_id_role).toInt();
+  const QString mod_name = index.data(ModListModel::mod_name_role).toString();
+  const QString path = ui->info_sdir_label->text() + "/" + QString::number(mod_id);
+  if(!sfs::exists(path.toStdString()))
+  {
+    Log::error(("Could not edit config: '" + path + "' does not exist").toStdString());
+    return;
+  }
+  auto* dialog = new ModConfigEditorDialog(path, mod_name, this);
+  dialog->setAttribute(Qt::WA_DeleteOnClose);
+  // A saved config changes staging, so the next deploy must refresh the deployed copy.
+  connect(dialog, &ModConfigEditorDialog::configSaved, this,
+          [this]() { emit getDeployerInfo(currentApp(), currentDeployer()); });
+  dialog->show();
+}
+
+void MainWindow::onShowInstanceDashboard()
+{
+  // fork #203: aggregate already-available mod info into a snapshot overview.
+  InstanceDashboardStats stats;
+  stats.app_name = ui->app_selection_box->currentText();
+  const auto& infos = mod_list_model_->getModInfo();
+  stats.total_mods = static_cast<int>(infos.size());
+  for(const auto& info : infos)
+  {
+    const bool enabled =
+      std::any_of(info.deployer_statuses.begin(), info.deployer_statuses.end(),
+                  [](bool s) { return s; });
+    if(enabled)
+      stats.enabled_mods++;
+    else
+      stats.disabled_mods++;
+  }
+  stats.plugin_count = -1; // not generically available
+  stats.last_deploy = "";
+  // Total staging size: best-effort recursive scan of the app's staging directory.
+  stats.total_staging_bytes = -1;
+  const std::string staging = ui->info_sdir_label->text().toStdString();
+  if(!staging.empty() && sfs::exists(staging))
+  {
+    std::error_code ec;
+    qint64 total = 0;
+    for(auto it = sfs::recursive_directory_iterator(
+                    staging, sfs::directory_options::skip_permission_denied, ec);
+        !ec && it != sfs::recursive_directory_iterator();
+        it.increment(ec))
+    {
+      std::error_code fec;
+      if(it->is_regular_file(fec) && !fec)
+        total += static_cast<qint64>(it->file_size(fec));
+    }
+    if(!ec)
+      stats.total_staging_bytes = total;
+  }
+  stats.status_line = stats.total_mods == 0
+                        ? "No mods installed yet"
+                        : QString("%1 mods installed (%2 enabled)")
+                            .arg(stats.total_mods)
+                            .arg(stats.enabled_mods);
+  InstanceDashboardDialog dialog(stats, this);
+  dialog.exec();
+}
+
+void MainWindow::onToggleToolsPane(bool visible)
+{
+  // fork #78: the Tools pane is the "Tools" header label plus the tool table.
+  ui->label_5->setVisible(visible);
+  ui->info_tool_list->setVisible(visible);
+  QSettings settings = QSettings(QCoreApplication::applicationName());
+  settings.setValue("show_tools_pane", visible);
+}
+
+void MainWindow::onSetModCategory()
+{
+  // fork #198: assign a free-text category to every selected mod (falls back to current row).
+  auto mod_ids = ui->mod_list->getSelectedModIds();
+  const auto index = mod_list_proxy_->mapToSource(ui->mod_list->selectionModel()->currentIndex());
+  if(mod_ids.empty())
+  {
+    if(!index.isValid())
+      return;
+    mod_ids.push_back(mod_list_model_->data(index, ModListModel::mod_id_role).toInt());
+  }
+  // Pre-fill with the current category of the focused row, if any.
+  const QString current =
+    index.isValid() ? index.data(ModListModel::category_role).toString() : QString();
+  bool ok = false;
+  const QString category = QInputDialog::getText(
+    this, "Set category", "Category (leave empty to clear):", QLineEdit::Normal, current, &ok);
+  if(!ok)
+    return;
+  for(int mod_id : mod_ids)
+    emit setModCategory(currentApp(), mod_id, category);
+  emit getModInfo(currentApp());
+}
+
+void MainWindow::onOpenBsaBrowser()
+{
+  // fork #201: open the read-only BSA/BA2 archive browser (self-contained dialog).
+  auto* dialog = new BsaBrowserDialog(this);
+  dialog->setAttribute(Qt::WA_DeleteOnClose);
+  dialog->show();
+}
+
+void MainWindow::onMergeMods()
+{
+  // fork #148: merge the selected mods' files into one chosen target mod.
+  auto mod_ids = ui->mod_list->getSelectedModIds();
+  if(mod_ids.size() < 2)
+  {
+    QMessageBox::information(
+      this, "Merge mods", "Select two or more mods to merge into one entry.");
+    return;
+  }
+  // Offer the selected mods as merge targets (the kept entry).
+  QStringList names;
+  std::vector<int> id_by_index;
+  for(const auto& info : mod_list_model_->getModInfo())
+  {
+    if(std::find(mod_ids.begin(), mod_ids.end(), info.mod.id) != mod_ids.end())
+    {
+      names << QString::fromStdString(info.mod.name);
+      id_by_index.push_back(info.mod.id);
+    }
+  }
+  if(id_by_index.size() < 2)
+    return;
+  bool ok = false;
+  const QString chosen = QInputDialog::getItem(
+    this, "Merge into", "Keep all merged files under which mod?", names, 0, false, &ok);
+  if(!ok)
+    return;
+  const int idx = names.indexOf(chosen);
+  if(idx < 0)
+    return;
+  const int target = id_by_index[idx];
+  const auto reply = QMessageBox::question(
+    this,
+    "Merge mods?",
+    QString("Merge %1 mods into \"%2\"? The other selected mods will be removed.")
+      .arg(mod_ids.size())
+      .arg(chosen),
+    QMessageBox::Yes | QMessageBox::No,
+    QMessageBox::No);
+  if(reply != QMessageBox::Yes)
+    return;
+  setStatusMessage("Merging mods");
+  setBusyStatus(true);
+  emit mergeMods(currentApp(), mod_ids, target);
+  emit getModInfo(currentApp());
+}
+
+void MainWindow::onIgnoreUpdates()
+{
+  const auto mod_ids = ui->mod_list->getSelectedModIds();
+  if(mod_ids.empty())
+    return;
+  // The checkable action has already toggled; its new state is the desired value for all selected.
+  const bool ignored = ignore_updates_action_->isChecked();
+  Log::info(std::format("{} update notifications for {} mod{}.",
+                        ignored ? "Ignoring" : "Unignoring",
+                        mod_ids.size(),
+                        mod_ids.size() == 1 ? "" : "s"));
+  for(const int mod_id : mod_ids)
+    emit setUpdateIgnored(currentApp(), mod_id, ignored);
+  emit getModInfo(currentApp());
+}
+
+void MainWindow::onExportModArchive()
+{
+  const auto mod_ids = ui->mod_list->getSelectedModIds();
+  if(mod_ids.size() != 1)
+  {
+    QMessageBox::information(this, "Export Archive", "Select exactly one mod to export.");
+    return;
+  }
+  const int mod_id = mod_ids[0];
+  QString default_name = "mod.zip";
+  for(const auto& info : mod_list_model_->getModInfo())
+  {
+    if(info.mod.id == mod_id)
+    {
+      default_name = QString::fromStdString(info.mod.name) + ".zip";
+      break;
+    }
+  }
+  const QString target = QFileDialog::getSaveFileName(
+    this, "Export Mod Archive", default_name, "Zip archive (*.zip)");
+  if(target.isEmpty())
+    return;
+  setStatusMessage("Exporting mod archive");
+  setBusyStatus(true);
+  emit exportModArchive(currentApp(), mod_id, std::filesystem::path(target.toStdString()));
+}
+
+void MainWindow::onPreviewModFiles()
+{
+  // fork #209: open the asset preview dialog on the selected mod's staging directory.
+  const auto index = mod_list_proxy_->mapToSource(ui->mod_list->selectionModel()->currentIndex());
+  if(!index.isValid())
+    return;
+  const int mod_id = mod_list_model_->data(index, ModListModel::mod_id_role).toInt();
+  const QString mod_name = index.data(ModListModel::mod_name_role).toString();
+  const QString path = ui->info_sdir_label->text() + "/" + QString::number(mod_id);
+  if(!sfs::exists(path.toStdString()))
+  {
+    Log::error(("Could not preview files: '" + path + "' does not exist").toStdString());
+    return;
+  }
+  auto* dialog = new AssetPreviewDialog(path, mod_name, this);
+  dialog->setAttribute(Qt::WA_DeleteOnClose);
+  dialog->show();
+}
+
+void MainWindow::onUpdateModFromLocal()
+{
+  // fork #66: replace the selected mod's files from a chosen local archive, keeping its config.
+  const auto index = mod_list_proxy_->mapToSource(ui->mod_list->selectionModel()->currentIndex());
+  if(!index.isValid())
+    return;
+  const int mod_id = mod_list_model_->data(index, ModListModel::mod_id_role).toInt();
+  const QString mod_name = index.data(ModListModel::mod_name_role).toString();
+  const QString file = QFileDialog::getOpenFileName(
+    this,
+    "Select archive to update \"" + mod_name + "\" from",
+    QStandardPaths::writableLocation(QStandardPaths::HomeLocation),
+    "Archives (*.zip *.7z *.rar *.tar *.gz *.bz2 *.xz *.archive *.fomod);;All files (*)");
+  if(file.isEmpty())
+    return;
+  setStatusMessage("Updating mod files");
+  setBusyStatus(true);
+  emit updateModFromLocal(currentApp(), mod_id, std::filesystem::path(file.toStdString()));
+  emit getModInfo(currentApp());
+}
+
+void MainWindow::onShowRestorePoints()
+{
+  // fork #54: ask the worker for the restore-point list; answered by onRestorePoints.
+  if(currentApp() < 0)
+    return;
+  emit requestRestorePoints(currentApp());
+}
+
+void MainWindow::onRestorePoints(std::vector<RestorePoint> restore_points, int app_id)
+{
+  // fork #54: show the restore-point dialog and act on restore/delete requests.
+  if(app_id != currentApp())
+    return;
+  auto* dialog = new RestorePointsDialog(restore_points, this);
+  dialog->setAttribute(Qt::WA_DeleteOnClose);
+  connect(dialog,
+          &RestorePointsDialog::restoreRequested,
+          this,
+          [this](int index)
+          {
+            emit restoreRestorePoint(currentApp(), index);
+            emit getDeployerInfo(currentApp(), currentDeployer());
+            emit getModInfo(currentApp());
+          });
+  connect(dialog,
+          &RestorePointsDialog::deleteRequested,
+          this,
+          [this](int index) { emit deleteRestorePoint(currentApp(), index); });
+  dialog->exec();
+}
+
+void MainWindow::onShowPluginFlags()
+{
+  // fork #202: ask the worker for plugin flag info; answered by onPluginFlags.
+  if(currentApp() < 0)
+    return;
+  emit requestPluginFlags(currentApp());
+}
+
+void MainWindow::onShowNexusNews()
+{
+  // fork #211: open the Nexus news/announcements feed dialog.
+  auto* dialog = new NexusNewsDialog(this);
+  dialog->setAttribute(Qt::WA_DeleteOnClose);
+  dialog->show();
+}
+
+void MainWindow::onImportWabbajack()
+{
+  // fork #197: import a .wabbajack modlist and queue its Nexus-hosted mods for download via
+  // the same per-mod path used by Collections (#1). Wabbajack install directives (binary
+  // patches / inlined files / FOMOD replay) are not applied; this obtains the listed mods.
+  if(currentApp() < 0)
+  {
+    QMessageBox::information(
+      this, "Import Wabbajack Modlist", "Select or create an application first.");
+    return;
+  }
+  auto* dialog = new WabbajackImportDialog(this);
+  dialog->setAttribute(Qt::WA_DeleteOnClose);
+  const int app_id = currentApp();
+  connect(dialog,
+          &WabbajackImportDialog::requestNexusDownload,
+          this,
+          [this, app_id](QString game_name, int mod_id, int file_id, QString version)
+          {
+            // Mirror Collection::Entry::modUrl(): the Nexus mod id is carried in the URL,
+            // and -1 is passed as the Limo target group (fresh install).
+            const QString mod_url =
+              "https://www.nexusmods.com/" + game_name + "/mods/" + QString::number(mod_id);
+            onModDownloadRequested(app_id, -1, file_id, mod_url, version);
+          });
+  dialog->show();
+}
+
+void MainWindow::onShowDeploymentPreview()
+{
+  // fork #49: ask the worker to compute a dry-run deployment plan; answered by onDeploymentPlans.
+  if(currentApp() < 0)
+    return;
+  setStatusMessage("Computing deployment preview");
+  setBusyStatus(true);
+  emit requestDeploymentPreview(currentApp());
+}
+
+void MainWindow::onDeploymentPlans(std::vector<Deployer::DeploymentPlan> plans, int app_id)
+{
+  // fork #49: show the read-only dry-run preview of what a deployment would change.
+  setBusyStatus(false);
+  setStatusMessage("");
+  if(app_id != currentApp())
+    return;
+  DeployPreviewDialog dialog(plans, this);
+  dialog.exec();
+}
+
+void MainWindow::onShowPluginCleanInfo()
+{
+  // fork #212: ask the worker for LOOT dirty/clean info; answered by onPluginCleanInfo.
+  if(currentApp() < 0)
+    return;
+  setStatusMessage("Reading LOOT dirty-plugin data");
+  setBusyStatus(true);
+  emit requestPluginCleanInfo(currentApp());
+}
+
+void MainWindow::onSetTw3VanillaScriptsRoot()
+{
+  // fork #59: pick the unpacked Witcher 3 vanilla scripts root used as the 3-way merge base.
+  if(currentApp() < 0)
+    return;
+  const QString dir = QFileDialog::getExistingDirectory(
+    this,
+    "Select the unpacked Witcher 3 vanilla scripts folder (content0/scripts)",
+    QStandardPaths::writableLocation(QStandardPaths::HomeLocation),
+    QFileDialog::ShowDirsOnly | QFileDialog::DontResolveSymlinks);
+  if(dir.isEmpty())
+    return;
+  emit setTw3VanillaScriptsRoot(currentApp(), dir);
+  setStatusMessage("Witcher 3 vanilla scripts folder set", 3000);
+}
+
+void MainWindow::onPluginCleanInfo(std::vector<PluginCleanInfoView> plugins, int app_id)
+{
+  // fork #212: present the per-plugin dirty/clean state in a simple read-only table.
+  setBusyStatus(false);
+  setStatusMessage("");
+  if(app_id != currentApp())
+    return;
+  if(plugins.empty())
+  {
+    QMessageBox::information(
+      this,
+      "Plugin Cleaning Info",
+      "No LOOT dirty-plugin data is available (this app has no LOOT deployer, or LOOT support "
+      "is not built in).");
+    return;
+  }
+  QDialog dialog(this);
+  dialog.setWindowTitle("Plugin Cleaning Info (LOOT masterlist)");
+  dialog.resize(640, 480);
+  auto* layout = new QVBoxLayout(&dialog);
+  auto* table = new QTableWidget(&dialog);
+  table->setColumnCount(5);
+  table->setHorizontalHeaderLabels(
+    { "Plugin", "Status", "ITM", "Deleted refs", "Cleaning utility" });
+  table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+  table->setRowCount(static_cast<int>(plugins.size()));
+  for(int row = 0; row < static_cast<int>(plugins.size()); row++)
+  {
+    const auto& p = plugins[row];
+    table->setItem(row, 0, new QTableWidgetItem(QString::fromStdString(p.plugin)));
+    table->setItem(row, 1, new QTableWidgetItem(p.is_dirty ? "Dirty" : "Clean"));
+    table->setItem(row, 2, new QTableWidgetItem(QString::number(p.itm_count)));
+    table->setItem(row, 3, new QTableWidgetItem(QString::number(p.deleted_reference_count)));
+    table->setItem(
+      row, 4, new QTableWidgetItem(QString::fromStdString(p.cleaning_utility)));
+  }
+  table->resizeColumnsToContents();
+  layout->addWidget(table);
+  auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close, &dialog);
+  connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+  layout->addWidget(buttons);
+  dialog.exec();
+}
+
+void MainWindow::onPluginFlags(std::vector<PluginDeployer::PluginFlagInfo> plugins, int app_id)
+{
+  // fork #202: show the plugin ESM/ESL flags dialog.
+  if(app_id != currentApp())
+    return;
+  if(plugins.empty())
+  {
+    QMessageBox::information(
+      this,
+      "Plugin ESM/ESL Flags",
+      "This application has no plugin deployer, or it currently manages no plugins.");
+    return;
+  }
+  PluginFlagsDialog dialog(plugins, this);
+  dialog.exec();
+}
+
+void MainWindow::on_refresh_button_clicked()
+{
+  // fork #81: re-scan reverse deployers so externally produced files become visible.
+  if(currentApp() < 0)
+    return;
+  setStatusMessage("Refreshing files");
+  setBusyStatus(true);
+  emit refreshReverseDeployers(currentApp());
+  emit getDeployerInfo(currentApp(), currentDeployer());
+}
+
+void MainWindow::onForceRedeploy()
+{
+  // fork #208: purge then redeploy all deployers from scratch (repair drift/tampering).
+  if(currentApp() < 0)
+    return;
+  const auto reply = QMessageBox::question(
+    this,
+    "Force redeploy?",
+    "This will undeploy every deployer and then redeploy all enabled mods from scratch.\n\n"
+    "Use this to recover from drift or external tampering with the deployed files. Continue?",
+    QMessageBox::Yes | QMessageBox::No,
+    QMessageBox::No);
+  if(reply != QMessageBox::Yes)
+    return;
+  setStatusMessage("Redeploying mods");
+  setBusyStatus(true);
+  emit forceRedeployMods(currentApp());
+}
+
+void MainWindow::onPruneArchives()
+{
+  // fork #145: ask the worker for the list of prunable archives; answered by onPrunableArchives.
+  if(currentApp() < 0)
+    return;
+  setStatusMessage("Scanning for old archive versions");
+  setBusyStatus(true);
+  emit requestPrunableArchives(currentApp());
+}
+
+void MainWindow::onPrunableArchives(std::vector<PrunableArchive> archives,
+                                    unsigned long total_size,
+                                    int app_id)
+{
+  // fork #145: show the confirmation dialog and, if accepted, delete the listed archives.
+  setBusyStatus(false);
+  if(app_id != currentApp())
+    return;
+  if(archives.empty())
+  {
+    setStatusMessage("No old archive versions to remove", 3000);
+    QMessageBox::information(this,
+                             "Remove Old Archive Versions",
+                             "No outdated archive versions were found to remove.");
+    return;
+  }
+  std::vector<std::pair<std::filesystem::path, unsigned long>> items;
+  items.reserve(archives.size());
+  for(const auto& archive : archives)
+    items.emplace_back(archive.path, archive.size);
+  PruneVersionsDialog dialog(items, total_size, this);
+  if(dialog.exec() != QDialog::Accepted)
+    return;
+  std::vector<std::filesystem::path> paths;
+  paths.reserve(archives.size());
+  for(const auto& archive : archives)
+    paths.push_back(archive.path);
+  emit pruneArchives(currentApp(), paths);
+  setStatusMessage("Old archive versions removed", 3000);
+}
+
+void MainWindow::onEditModRules()
+{
+  const auto index = mod_list_proxy_->mapToSource(ui->mod_list->selectionModel()->currentIndex());
+  if(!index.isValid())
+    return;
+  const int mod_id = mod_list_model_->data(index, ModListModel::mod_id_role).toInt();
+  emit getModRulesFor(currentApp(), mod_id);
+}
+
+void MainWindow::onGetModRules(int app_id, int mod_id, std::vector<ModRule> rules)
+{
+  if(app_id != currentApp())
+    return;
+  QString source_name;
+  std::vector<std::pair<int, QString>> all_mods;
+  for(const auto& mod_info : mod_list_model_->getModInfo())
+  {
+    if(mod_info.mod.id == mod_id)
+      source_name = QString::fromStdString(mod_info.mod.name);
+    else
+      all_mods.emplace_back(mod_info.mod.id, QString::fromStdString(mod_info.mod.name));
+  }
+  manage_mod_rules_dialog_->setupDialog(app_id, mod_id, source_name, all_mods, rules);
+  manage_mod_rules_dialog_->show();
+}
+
+void MainWindow::onModRulesChanged(int app_id, int source_mod_id, std::vector<ModRule> rules)
+{
+  emit setModRulesFor(app_id, source_mod_id, rules);
+}
+
+void MainWindow::onConflictDetails()
+{
+  if(deployer_model_->rowCount() == 0)
+    return;
+  const auto index = deployer_list_proxy_->mapToSource(ui->deployer_list->currentIndex());
+  conflict_detail_mod_id_ = deployer_model_->data(index, ModListModel::mod_id_role).toInt();
+  conflict_detail_mod_name_ = deployer_model_->data(index, ModListModel::mod_name_role).toString();
+  setStatusMessage("Finding file conflicts");
+  setBusyStatus(true);
+  emit getFileConflicts(currentApp(), currentDeployer(), conflict_detail_mod_id_, false);
+}
+
+void MainWindow::onRenameSeparator()
+{
+  // fork #10: start inline editing of the selected separator's name.
+  const auto proxy_index = ui->deployer_list->currentIndex();
+  if(!proxy_index.isValid())
+    return;
+  const auto name_index = proxy_index.siblingAtColumn(DeployerListModel::name_col);
+  ui->deployer_list->setCurrentIndex(name_index);
+  ui->deployer_list->edit(name_index);
+}
+
+void MainWindow::onDeleteSeparator()
+{
+  // fork #10: delete the selected separator, promoting its children, then persist.
+  const auto src_index = deployer_list_proxy_->mapToSource(ui->deployer_list->currentIndex());
+  if(!deployer_model_->isSeparator(src_index))
+    return;
+  deployer_model_->removeSeparator(src_index);
+  emit commitChanges(currentApp(), currentDeployer());
+  emit getDeployerInfo(currentApp(), currentDeployer());
+}
+
+void MainWindow::onManageGroups()
+{
+  emit getGroupData(currentApp());
+}
+
+void MainWindow::onGetGroupData(int app_id,
+                                std::vector<std::string> group_names,
+                                std::vector<std::string> group_notes,
+                                std::vector<std::vector<int>> group_members,
+                                std::vector<int> active_members)
+{
+  if(app_id != currentApp())
+    return;
+  std::map<int, std::string> mod_names;
+  for(const auto& mod_info : mod_list_model_->getModInfo())
+    mod_names[mod_info.mod.id] = mod_info.mod.name;
+  manage_groups_dialog_->setupDialog(app_id,
+                                     static_cast<int>(group_names.size()),
+                                     group_names,
+                                     group_notes,
+                                     group_members,
+                                     active_members,
+                                     mod_names);
+  manage_groups_dialog_->show();
+}
+
+void MainWindow::onGroupRenamed(int app_id, int group, QString name)
+{
+  emit setGroupName(app_id, group, name);
+  if(app_id == currentApp())
+    emit getModInfo(app_id);
+}
+
+void MainWindow::onGroupNotesChanged(int app_id, int group, QString notes)
+{
+  emit setGroupNotes(app_id, group, notes);
+}
+
+void MainWindow::onGroupDissolved(int app_id, int group)
+{
+  emit dissolveGroup(app_id, group);
+  if(app_id == currentApp())
+    emit getModInfo(app_id);
+}
+
+void MainWindow::onMergeTw3Scripts()
+{
+  setStatusMessage("Merging Witcher 3 scripts");
+  setBusyStatus(true);
+  emit mergeTw3Scripts(currentApp(), currentDeployer());
+}
+
+void MainWindow::onMergeTw3Config()
+{
+  setStatusMessage("Merging Witcher 3 config");
+  setBusyStatus(true);
+  emit mergeTw3Config(currentApp(), currentDeployer());
+}
+
+void MainWindow::onCyberpunkSetup()
+{
+  setBusyStatus(true);
+  emit getCyberpunkSetupInfo(currentApp(), currentDeployer());
+}
+
+void MainWindow::onDeployRedmods()
+{
+  setStatusMessage("Preparing REDmod deployment");
+  setBusyStatus(true);
+  emit deployRedMods(currentApp(), currentDeployer());
+}
+
+void MainWindow::onGameToolResult(QString title, QString message)
+{
+  QMessageBox::information(this, title, message);
+}
+
+
 void MainWindow::on_actionShow_Nexus_Page_triggered()
 {
   if(!initNexusApiKey())
@@ -3208,6 +5458,28 @@ void MainWindow::onGetNexusPage(int app_id, int mod_id, nexus::Page page)
   nexus_mod_dialog_->show();
 }
 
+// BEGIN feature #33: open the in-app NexusMods browser for the current app.
+void MainWindow::onBrowseNexusTriggered()
+{
+  if(!initNexusApiKey())
+    return;
+
+  // The app does not store a NexusMods domain, so derive a best-effort default from the
+  // current application's name (lowercased, alphanumeric only). The browser shows the
+  // domain in its title and the user can refine the search from there.
+  QString domain;
+  for(QChar c : ui->app_selection_box->currentText().toLower())
+  {
+    if(c.isLetterOrNumber())
+      domain.append(c);
+  }
+  nexus_browser_dialog_->setupDialog(currentApp(), domain);
+  nexus_browser_dialog_->show();
+  nexus_browser_dialog_->raise();
+  nexus_browser_dialog_->activateWindow();
+}
+// END feature #33.
+
 void MainWindow::onReceiveIpcMessage(QString message)
 {
   activateWindow();
@@ -3218,6 +5490,12 @@ void MainWindow::onReceiveIpcMessage(QString message)
   if(nexus::Api::nxmUrlIsValid(message_str))
   {
     Log::debug("Received download request for \"" + message.toStdString() + "\".");
+    if(currentApp() < 0)
+    {
+      setStatusMessage("Cannot start download: no application selected", 5000);
+      Log::error("Ignoring IPC download request: no valid application selected");
+      return;
+    }
     ImportModInfo info;
     info.app_id = currentApp();
     info.action_type = ImportModInfo::download;
@@ -3232,11 +5510,10 @@ void MainWindow::onReceiveIpcMessage(QString message)
 
 void MainWindow::onDownloadComplete(ImportModInfo info)
 {
+  import_active_ = false;
   onCompletedOperations("Download complete");
-  mod_import_queue_.pop();
   info.action_type = ImportModInfo::extract;
-  info.target_path = ui->info_sdir_label->text().toStdString();
-  info.target_path /= temp_dir_.toStdString();
+  info.target_path = info.target_path.parent_path() / temp_dir_.toStdString();
   mod_import_queue_.push(info);
   importMod();
 }
@@ -3261,10 +5538,38 @@ void MainWindow::onModDownloadRequested(int app_id,
 
 void MainWindow::onDownloadFailed()
 {
+  import_active_ = false;
   onCompletedOperations("Download failed");
-  mod_import_queue_.pop();
   if(!mod_import_queue_.empty())
     importMod();
+}
+
+// fork #1: Import a Nexus Collection. The dialog parses collection.json and, on accept,
+// emits modDownloadRequested per mod into the existing queued download/import flow.
+void MainWindow::onImportCollection()
+{
+  if(collection_dialog_->setupImport(currentApp()))
+    collection_dialog_->exec();
+}
+
+// fork #2: Export the current app's mods as a Nexus Collection manifest.
+void MainWindow::onExportCollection()
+{
+  const std::vector<ModInfo> mods = mod_list_model_->getModInfo();
+  // Derive the game domain from the first mod that carries a NexusMods source.
+  QString game_domain;
+  for(const ModInfo& info : mods)
+  {
+    const auto domain_and_id = nexus::Api::extractDomainAndModId(info.mod.remote_source);
+    if(domain_and_id)
+    {
+      game_domain = QString::fromStdString(domain_and_id->first);
+      break;
+    }
+  }
+  collection_dialog_->setupExport(
+    currentApp(), game_domain, ui->info_name_label->text(), mods);
+  collection_dialog_->exec();
 }
 
 void MainWindow::on_actionReinstall_From_Local_triggered()
@@ -3357,9 +5662,20 @@ void MainWindow::on_actionSuppress_Update_triggered()
 
 void MainWindow::onModInstallationComplete(bool success)
 {
+  if(mo2_pending_app_id_ >= 0)
+  {
+    if(success)
+    {
+      installNextMo2Mod();
+      return;
+    }
+    mo2_pending_mods_.clear();
+    mo2_pending_app_id_ = -1;
+  }
+
+  import_active_ = false;
   onCompletedOperations(success ? "Installation complete" : "Installation failed");
-  if(!mod_import_queue_.empty())
-    importMod();
+  importMod();
 }
 
 void MainWindow::onGetExternalChangesInfo(int app_id,
@@ -3383,6 +5699,17 @@ void MainWindow::onExternalChangesHandled(int app_id, int deployer, int num_depl
   setBusyStatus(false);
   if(deployer == num_deployers - 1 || !deploy_for_all_)
   {
+    // fork feature #49: deploy dry-run / preview is available on demand via the Tools menu
+    // ("Preview Deployment Changes" -> onShowDeploymentPreview -> onDeploymentPlans), which asks
+    // the worker to compute the plans and shows the read-only DeployPreviewDialog. An automatic
+    // confirm step in this deploy path would require ApplicationManager to deliver the populated
+    // per-deployer plans here via a signal; that wiring lives in another class, so it is not done
+    // inline (the previous staged branch was permanently dead and has been removed).
+    // fork #54: snapshot the load order before each deploy so it can be rolled back.
+    if(deploy)
+      emit createRestorePoint(
+        app_id,
+        "Before deploy " + QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm:ss"));
     const std::string action_string = deploy ? "Deploying" : "Undeploying";
     Log::info(action_string + " mods...");
     setStatusMessage((action_string + " mods").c_str());
@@ -3472,7 +5799,9 @@ void MainWindow::on_actionAdd_to_Ignore_List_triggered()
 {
   const auto index =
     deployer_list_proxy_->mapToSource(ui->deployer_list->selectionModel()->currentIndex());
-  int mod_id = deployer_model_->data(index, ModListModel::mod_id_role).toInt();
+  if(!index.isValid() || deployer_model_->isSeparator(index))
+    return;
+  const int mod_id = deployer_model_->data(index, ModListModel::mod_id_role).toInt();
   emit addModToIgnoreList(currentApp(), currentDeployer(), mod_id);
   emit getDeployerInfo(currentApp(), currentDeployer());
 }
@@ -3484,6 +5813,11 @@ void MainWindow::onLaunchToolButtonPressed(int row, int col)
   if(command.isEmpty())
   {
     Log::error(("Command for tool '" + name + "' is empty").toStdString());
+    QMessageBox::warning(
+      this,
+      "No command configured",
+      "No command is configured for tool '" + name +
+        "'.\n\nEdit the tool to set a command before running it.");
     return;
   }
   runConcurrent(command, name, "Tool", true);
@@ -3535,4 +5869,252 @@ void MainWindow::onModActionTriggered(int action)
                       action,
                       ui->deployer_list->currentIndex().data(ModListModel::mod_id_role).toInt());
   emit getDeployerInfo(currentApp(), currentDeployer());
+}
+
+void MainWindow::onSortAppsAlphaToggled(bool checked)
+{
+  // Persist the new setting immediately so it survives a crash as well.
+  sort_apps_alphabetically_ = checked;
+  QSettings(QCoreApplication::applicationName())
+    .setValue("sort_apps_alphabetically", sort_apps_alphabetically_);
+  // Rebuild the combo box in sorted or original order.
+  emit getApplicationNames(false);
+}
+
+// ---------------------------------------------------------------------------
+// MO2 import  (fork #45 / limo-app/limo#92)
+// ---------------------------------------------------------------------------
+
+void MainWindow::installNextMo2Mod()
+{
+  if(mo2_pending_mods_.empty())
+  {
+    const int app_id = mo2_pending_app_id_;
+    mo2_pending_app_id_ = -1;
+    onCompletedOperations("MO2 import complete");
+    emit getModInfo(app_id);
+    emit getDeployerInfo(app_id, 0);
+    importMod();
+    return;
+  }
+
+  const Mo2ModEntry entry = mo2_pending_mods_.front();
+  mo2_pending_mods_.erase(mo2_pending_mods_.begin());
+
+  const int remaining = static_cast<int>(mo2_pending_mods_.size());
+  setStatusMessage(
+    QString("Importing mod '%1' (%2 remaining)")
+      .arg(QString::fromStdString(entry.name))
+      .arg(remaining));
+  Log::info(std::format("MO2 import: installing '{}' ({} remaining)",
+                        entry.name, remaining));
+
+  ImportModInfo info;
+  info.app_id = mo2_pending_app_id_;
+  info.action_type = ImportModInfo::ActionType::install;
+  info.current_path = entry.source_path;
+  info.local_source = entry.source_path;
+  info.name = entry.name;
+  info.version = "";
+  info.installer = Installer::SIMPLEINSTALLER;
+  info.installer_flags = 0;
+  info.root_level = 0;
+  info.deployers = { 0 }; // deployer index 0 = the Simple Deployer created during import
+
+  info.enabled = entry.enabled;
+
+  setBusyStatus(true);
+  emit installMod(mo2_pending_app_id_, info);
+}
+
+void MainWindow::onImportMo2ActionTriggered()
+{
+  import_mo2_dialog_->init();
+  import_mo2_dialog_->show();
+}
+
+void MainWindow::onImportMo2DialogAccepted(EditApplicationInfo app_info,
+                                           Mo2ParseResult parse_result)
+{
+  if(parse_result.mods.empty())
+    Log::warning("MO2 import: no mods found — creating empty application");
+
+  // Create the staging directory if it doesn't exist yet
+  const sfs::path staging_dir(app_info.staging_dir);
+  std::error_code ec;
+  sfs::create_directories(staging_dir, ec);
+  if(ec)
+  {
+    Log::error(std::format("MO2 import: cannot create staging directory '{}': {}",
+                           staging_dir.string(), ec.message()));
+    return;
+  }
+
+  Log::info(std::format("MO2 import: importing {} mods from profile '{}'",
+                        parse_result.mods.size(), parse_result.profile_name));
+
+  // Store the mod list — consumed one entry at a time by installNextMo2Mod()
+  mo2_pending_mods_ = std::move(parse_result.mods);
+
+  // The new app will occupy index == current count (0-based)
+  mo2_pending_app_id_ = ui->app_selection_box->count();
+
+  setBusyStatus(true);
+  setStatusMessage("Creating MO2 application");
+  emit addApplication(app_info);
+  emit getApplicationNames(true);
+}
+
+// Fork issue #7: Export the current deployer's ordered mod list to CSV or Markdown.
+void MainWindow::on_actionExport_Mod_List_triggered()
+{
+  if(deployer_model_->rowCount() == 0)
+  {
+    message_box_->setText("No mods in the current deployer's load order to export.");
+    message_box_->setWindowTitle("Export Mod List");
+    message_box_->exec();
+    return;
+  }
+
+  const QString filter =
+    "CSV files (*.csv);;Markdown files (*.md);;All files (*)";
+  QString selected_filter;
+  const QString path = QFileDialog::getSaveFileName(
+    this, "Export Mod List", QDir::homePath(), filter, &selected_filter);
+  if(path.isEmpty())
+    return;
+
+  // Build a lookup map from mod id -> ModInfo for version and remote_source.
+  const std::vector<ModInfo>& all_mods = mod_list_model_->getModInfo();
+  std::unordered_map<int, const ModInfo*> mod_by_id;
+  mod_by_id.reserve(all_mods.size());
+  for(const auto& info : all_mods)
+    mod_by_id[info.mod.id] = &info;
+
+  const QString deployer_name =
+    ui->deployer_selection_box->currentText();
+
+  const bool is_csv =
+    path.endsWith(".csv", Qt::CaseInsensitive) ||
+    (!path.endsWith(".md", Qt::CaseInsensitive) && selected_filter.startsWith("CSV"));
+
+  QFile file(path);
+  if(!file.open(QIODevice::WriteOnly | QIODevice::Text))
+  {
+    message_box_->setText(
+      QString("Could not open file for writing:\n%1").arg(file.errorString()));
+    message_box_->setWindowTitle("Export Mod List");
+    message_box_->exec();
+    return;
+  }
+  QTextStream out(&file);
+
+  const int row_count = deployer_model_->rowCount();
+
+  if(is_csv)
+  {
+    // Helper lambda: quote a CSV field, escaping embedded double-quotes.
+    auto csv_field = [](const QString& s) -> QString
+    {
+      QString escaped = s;
+      // Neutralise CSV formula injection (OWASP): prefix risky leading characters.
+      if(!escaped.isEmpty())
+      {
+        const QChar first = escaped.at(0);
+        if(first == '=' || first == '+' || first == '-' || first == '@' ||
+           first == QChar('\t') || first == QChar('\r'))
+          escaped.prepend('\'');
+      }
+      escaped.replace("\"", "\"\"");
+      return "\"" + escaped + "\"";
+    };
+
+    out << "Load Order,Mod Name,Version,Enabled,Tags,Nexus URL\n";
+    for(int row = 0; row < row_count; ++row)
+    {
+      const QModelIndex idx = deployer_model_->index(row, 0, {});
+      const int mod_id = idx.data(ModListModel::mod_id_role).toInt();
+      const QString mod_name =
+        QString::fromStdString(deployer_model_->index(row, 0, {})
+                                 .data(ModListModel::mod_name_role)
+                                 .toString()
+                                 .toStdString());
+      const bool enabled =
+        idx.data(DeployerListModel::mod_status_role).toBool();
+
+      // Collect tags from the deployer model.
+      const QStringList tags =
+        idx.data(DeployerListModel::mod_tags_role).toStringList();
+
+      QString version;
+      QString remote_source;
+      if(mod_by_id.count(mod_id))
+      {
+        const ModInfo* info = mod_by_id.at(mod_id);
+        version = QString::fromStdString(info->mod.version);
+        remote_source = QString::fromStdString(info->mod.remote_source);
+      }
+
+      out << QString::number(row + 1) << ","
+          << csv_field(mod_name) << ","
+          << csv_field(version) << ","
+          << (enabled ? "yes" : "no") << ","
+          << csv_field(tags.join("; ")) << ","
+          << csv_field(remote_source) << "\n";
+    }
+  }
+  else
+  {
+    // Markdown table.
+    out << "# Mod List: " << deployer_name << "\n\n";
+    out << "| # | Mod Name | Version | Enabled | Tags | Nexus URL |\n";
+    out << "|---|----------|---------|---------|------|-----------|\n";
+
+    // Helper lambda: escape pipe characters inside a Markdown table cell.
+    auto md_cell = [](const QString& s) -> QString
+    {
+      QString escaped = s;
+      escaped.replace("|", "\\|");
+      return escaped;
+    };
+
+    for(int row = 0; row < row_count; ++row)
+    {
+      const QModelIndex idx = deployer_model_->index(row, 0, {});
+      const int mod_id = idx.data(ModListModel::mod_id_role).toInt();
+      const QString mod_name =
+        idx.data(ModListModel::mod_name_role).toString();
+      const bool enabled =
+        idx.data(DeployerListModel::mod_status_role).toBool();
+      const QStringList tags =
+        idx.data(DeployerListModel::mod_tags_role).toStringList();
+
+      QString version;
+      QString remote_source;
+      if(mod_by_id.count(mod_id))
+      {
+        const ModInfo* info = mod_by_id.at(mod_id);
+        version = QString::fromStdString(info->mod.version);
+        remote_source = QString::fromStdString(info->mod.remote_source);
+      }
+
+      // Render Nexus URL as a Markdown link when present.
+      QString url_cell;
+      if(!remote_source.isEmpty())
+        url_cell = "[link](" + md_cell(remote_source) + ")";
+
+      out << "| " << (row + 1)
+          << " | " << md_cell(mod_name)
+          << " | " << md_cell(version)
+          << " | " << (enabled ? "yes" : "no")
+          << " | " << md_cell(tags.join(", "))
+          << " | " << url_cell
+          << " |\n";
+    }
+  }
+
+  file.close();
+  Log::info("Exported mod list for deployer '" + deployer_name.toStdString() +
+            "' to '" + path.toStdString() + "'");
+  setStatusMessage(QString("Mod list exported to %1").arg(path), 4000);
 }

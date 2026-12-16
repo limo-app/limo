@@ -1,15 +1,16 @@
 #include "../src/core/casematchingdeployer.h"
 #include "../src/core/deployer.h"
+#include "matcher.h"
 #include "test_utils.h"
 #include <catch2/catch_test_macros.hpp>
 #include <filesystem>
-#include <iostream>
 #include <set>
 #include <ranges>
 
 
 TEST_CASE("Mods are added and removed", "[deployer]")
 {
+  resetAppDir();
   Deployer depl = Deployer(DATA_DIR / "source", DATA_DIR / "app", "");
   depl.addProfile();
   depl.addMod(2, true);
@@ -89,8 +90,8 @@ TEST_CASE("Loadorder is being changed", "[deployer]")
   depl.addMod(2, true);
   depl.addMod(0, true);
   depl.addMod(1, true);
-  depl.changeLoadorder(1, 0);
-  depl.changeLoadorder(1, 2);
+  depl.swapChild(1, 0);
+  depl.swapChild(1, 2);
   depl.deploy();
   verifyDirsAreEqual(DATA_DIR / "app", DATA_DIR / "target" / "mod012", true);
 }
@@ -106,7 +107,7 @@ TEST_CASE("Profiles", "[deployer]")
   depl.setProfile(1);
   depl.addMod(0, true);
   depl.addMod(2, true);
-  depl.changeLoadorder(0, 1);
+  depl.swapChild(0, 1);
   depl.deploy();
   SECTION("Copy profile")
   verifyDirsAreEqual(DATA_DIR / "app", DATA_DIR / "target" / "mod012", true);
@@ -163,20 +164,38 @@ TEST_CASE("Conflict groups are created", "[deployer]")
 
 TEST_CASE("Mods are sorted", "[deployer]")
 {
+  // Arrange
+  // getTraversalItems() returns the Root node first, then mods with empty display names
+  // (the base deployer carries ids, not names). Order reflects the deterministic conflict-group
+  // sort: group {4,6} -> 6,4; group {0,1,2,3,5} -> 5,0,2,1,3; group {7} -> 7.
+  auto root = std::make_shared<DeployerEntry>(true, "Root", -2);
+  auto expectedEntry0 = std::make_shared<DeployerModInfo>(false, "", "", 0, true);
+  auto expectedEntry1 = std::make_shared<DeployerModInfo>(false, "", "", 1, true);
+  auto expectedEntry2 = std::make_shared<DeployerModInfo>(false, "", "", 2, true);
+  auto expectedEntry3 = std::make_shared<DeployerModInfo>(false, "", "", 3, true);
+  auto expectedEntry4 = std::make_shared<DeployerModInfo>(false, "", "", 4, true);
+  auto expectedEntry5 = std::make_shared<DeployerModInfo>(false, "", "", 5, true);
+  auto expectedEntry6 = std::make_shared<DeployerModInfo>(false, "", "", 6, true);
+  auto expectedEntry7 = std::make_shared<DeployerModInfo>(false, "", "", 7, true);
+  std::vector<std::weak_ptr<DeployerEntry>> expectedEntries = {
+    root,
+    expectedEntry6,
+    expectedEntry4,
+    expectedEntry5,
+    expectedEntry0,
+    expectedEntry2,
+    expectedEntry1,
+    expectedEntry3,
+    expectedEntry7
+  };
+
   Deployer depl(DATA_DIR / "source" / "conflicts", DATA_DIR / "app", "");
   depl.addProfile();
   for(int i : { 5, 6, 0, 7, 4, 2, 1, 3 })
     depl.addMod(i, true);
   depl.sortModsByConflicts();
-  REQUIRE_THAT(depl.getLoadorder(),
-               Catch::Matchers::UnorderedEquals(std::vector<std::tuple<int, bool>>{ { 5, true },
-                                                                                    { 0, true },
-                                                                                    { 2, true },
-                                                                                    { 1, true },
-                                                                                    { 3, true },
-                                                                                    { 6, true },
-                                                                                    { 4, true },
-                                                                                    { 7, true } }));
+  REQUIRE_THAT(depl.getLoadorder()->getTraversalItems(),
+               EqualsDeployerEntryVector(expectedEntries));
 }
 
 TEST_CASE("Case matching deployer", "[deployer]")
@@ -263,13 +282,23 @@ TEST_CASE("Files are deployed as sym links", "[deployer]")
   depl.addMod(2, true);
   depl.deploy();
   verifyDirsAreEqual(DATA_DIR / "app", DATA_DIR / "target" / "mod012", false);
+  // Pre-existing app files that no mod overwrites: these remain plain files (not symlinks).
+  // Excluded by full relative path so that identically-named deployed files (e.g. the
+  // root "0" and "f/g/0", which are real symlinks) are still checked.
+  const std::set<std::filesystem::path> non_overwritten_files{
+    "a/file.cfg", // pre-existing app file, no mod provides a/file.cfg
+    "c/wasd",     // pre-existing app file, no mod provides c/wasd
+    "c/0",        // pre-existing app file, no mod provides c/0
+  };
   for(const auto& dir_entry : std::filesystem::recursive_directory_iterator(DATA_DIR / "app"))
   {
-    // exclude directories, files which are not overwritten and .lmmfiles
+    const auto rel_path =
+      std::filesystem::relative(dir_entry.path(), DATA_DIR / "app");
+    // exclude directories, files which are not overwritten and limo metadata files
     if(!dir_entry.is_directory() && dir_entry.path().extension() != ".lmmbak"
-      && dir_entry.path().filename() != ".lmmfiles" && dir_entry.path().filename() != "file.cfg"
-      && dir_entry.path().filename() != "wasd" && dir_entry.path().filename() != "0"
-      && dir_entry.path().filename() != ".lmm_managed_dir")
+      && dir_entry.path().filename() != ".lmmfiles"
+      && dir_entry.path().filename() != ".lmm_managed_dir"
+      && !non_overwritten_files.contains(rel_path))
         REQUIRE(std::filesystem::is_symlink(dir_entry.path()));
   }
 }

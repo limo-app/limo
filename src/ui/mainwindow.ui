@@ -467,15 +467,21 @@
                   <property name="sortingEnabled">
                    <bool>true</bool>
                   </property>
-                  <attribute name="horizontalHeaderShowSortIndicator" stdset="0">
-                   <bool>true</bool>
-                  </attribute>
-                  <attribute name="horizontalHeaderStretchLastSection">
-                   <bool>true</bool>
-                  </attribute>
-                  <attribute name="verticalHeaderVisible">
-                   <bool>false</bool>
-                  </attribute>
+                  <property name="headerHidden">
+                    <bool>false</bool>
+                  </property>
+                  <property name="rootIsDecorated">
+                    <bool>true</bool>
+                  </property>
+                  <property name="uniformRowHeights">
+                    <bool>true</bool>
+                  </property>
+                  <property name="itemsExpandable">
+                    <bool>true</bool>
+                  </property>
+                  <property name="animated">
+                    <bool>true</bool>
+                  </property>
                  </widget>
                 </item>
                </layout>
@@ -844,11 +850,24 @@
                </item>
                <item row="0" column="2">
                 <widget class="QToolButton" name="deployer_tool_button">
+                 <property name="toolTip">
+                  <string>Add or manage deployers — these link a group of mods into a target directory of the game. Click the arrow for more options.</string>
+                 </property>
                  <property name="text">
                   <string/>
                  </property>
                  <property name="popupMode">
                   <enum>QToolButton::ToolButtonPopupMode::MenuButtonPopup</enum>
+                 </property>
+                </widget>
+               </item>
+               <item row="0" column="3">
+                <widget class="QPushButton" name="deployer_add_separator_button">
+                 <property name="toolTip">
+                  <string>Add a category or separator to this deployer</string>
+                 </property>
+                 <property name="text">
+                  <string>Add separator</string>
                  </property>
                 </widget>
                </item>
@@ -882,6 +901,19 @@
                  </property>
                  <property name="text">
                   <string>Undeploy</string>
+                 </property>
+                </widget>
+               </item>
+               <item row="0" column="6">
+                <widget class="QPushButton" name="refresh_button">
+                 <property name="toolTip">
+                  <string>Re-scan reverse-deployer files (e.g. tool output) without a deploy/undeploy cycle</string>
+                 </property>
+                 <property name="text">
+                  <string>Refresh</string>
+                 </property>
+                 <property name="icon">
+                  <iconset theme="view-refresh"/>
                  </property>
                 </widget>
                </item>
@@ -966,9 +998,6 @@
                      <property name="selectionBehavior">
                       <enum>QAbstractItemView::SelectionBehavior::SelectItems</enum>
                      </property>
-                     <attribute name="horizontalHeaderStretchLastSection">
-                      <bool>true</bool>
-                     </attribute>
                     </widget>
                    </item>
                   </layout>
@@ -1160,15 +1189,6 @@
               <property name="alternatingRowColors">
                <bool>true</bool>
               </property>
-              <attribute name="horizontalHeaderShowSortIndicator" stdset="0">
-               <bool>false</bool>
-              </attribute>
-              <attribute name="horizontalHeaderStretchLastSection">
-               <bool>true</bool>
-              </attribute>
-              <attribute name="verticalHeaderVisible">
-               <bool>false</bool>
-              </attribute>
              </widget>
             </item>
            </layout>
@@ -1302,6 +1322,9 @@
           </item>
           <item row="0" column="5">
            <widget class="QToolButton" name="profile_tool_button">
+            <property name="toolTip">
+             <string>Add or manage profiles — separate mod load-outs you can switch between. Click the arrow for more options.</string>
+            </property>
             <property name="text">
              <string/>
             </property>
@@ -1339,7 +1362,7 @@
           <item row="0" column="6">
            <widget class="QLineEdit" name="search_field">
             <property name="placeholderText">
-             <string>Search mods by name or ID</string>
+             <string>Search mods by name, tag, note or ID</string>
             </property>
             <property name="clearButtonEnabled">
              <bool>true</bool>
@@ -1351,6 +1374,9 @@
           </item>
           <item row="0" column="2">
            <widget class="QToolButton" name="app_tool_button">
+            <property name="toolTip">
+             <string>Add or manage applications (games) for Limo to mod. Click the arrow for more options.</string>
+            </property>
             <property name="text">
              <string/>
             </property>
@@ -1642,11 +1668,22 @@
     <enum>QAction::MenuRole::NoRole</enum>
    </property>
   </action>
+  <action name="actionExport_Mod_List">
+   <property name="icon">
+    <iconset theme="document-save-as"/>
+   </property>
+   <property name="text">
+    <string>Export Mod List</string>
+   </property>
+   <property name="toolTip">
+    <string>Export the current deployer's ordered mod list to CSV or Markdown</string>
+   </property>
+  </action>
  </widget>
  <customwidgets>
   <customwidget>
    <class>ModListView</class>
-   <extends>QTableView</extends>
+   <extends>QTreeView</extends>
    <header location="global">ui/modlistview.h</header>
   </customwidget>
   <customwidget>

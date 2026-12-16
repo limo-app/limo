@@ -5,6 +5,8 @@ bool wildcardMatch(const std::string& target, const std::string& expression)
 {
   if(expression.empty())
     return false;
+  if(expression.find('*') == std::string::npos)
+    return expression == target;
   if(expression.find_first_not_of("*") == std::string::npos)
     return true;
 
