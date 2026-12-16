@@ -617,19 +617,15 @@ int cmdList(const std::vector<std::string>& sub_args, bool json_out)
     if(deployer_id < 0 || deployer_id >= am.getCliDeployerNames(app_id).size())
       return cliError("Deployer ID is out of range.");
     const auto loadorder = am.getCliLoadorder(app_id, deployer_id);
-    // Build an id->name map from the mod info so the load order is human-readable.
-    std::map<int, std::string> names;
-    for(const auto& mi : am.getCliModInfo(app_id))
-      names[mi.mod.id] = mi.mod.name;
     if(json_out)
     {
       QJsonArray arr;
-      for(int pos = 0; const auto& [mod_id, enabled] : loadorder)
+      for(int pos = 0; const auto& [mod_id, enabled, name] : loadorder)
       {
         QJsonObject o;
         o["position"] = pos++;
         o["id"] = mod_id;
-        o["name"] = QString::fromStdString(names.count(mod_id) ? names[mod_id] : "");
+        o["name"] = QString::fromStdString(name);
         o["enabled"] = enabled;
         arr.append(o);
       }
@@ -637,9 +633,9 @@ int cmdList(const std::vector<std::string>& sub_args, bool json_out)
     }
     else
     {
-      for(int pos = 0; const auto& [mod_id, enabled] : loadorder)
+      for(int pos = 0; const auto& [mod_id, enabled, name] : loadorder)
         std::cout << pos++ << ": [" << (enabled ? "x" : " ") << "] " << mod_id << " "
-                  << (names.count(mod_id) ? names[mod_id] : "") << "\n";
+                  << name << "\n";
     }
     return 0;
   }

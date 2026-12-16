@@ -37,7 +37,7 @@ int ConflictsModel::columnCount(const QModelIndex& parent) const
 
 QVariant ConflictsModel::data(const QModelIndex& index, int role) const
 {
-  if(!index.isValid())
+  if(!index.isValid() || index.row() >= rowCount())
     return QVariant();
 
   const int row = index.row();
@@ -47,7 +47,7 @@ QVariant ConflictsModel::data(const QModelIndex& index, int role) const
   {
     if(col == file_col)
       return conflicts_[row].file.c_str();
-    if(col == winner_col)
+    if(col == winner_col && !conflicts_[row].mod_names.empty() && !conflicts_[row].mod_ids.empty())
     {
       return std::format(
                "{} [{}]", conflicts_[row].mod_names.back(), conflicts_[row].mod_ids.back())
@@ -62,7 +62,7 @@ QVariant ConflictsModel::data(const QModelIndex& index, int role) const
     }
   }
 
-  if(role == Qt::ForegroundRole)
+  if(role == Qt::ForegroundRole && !conflicts_[row].mod_ids.empty())
     return conflicts_[row].mod_ids.back() == base_id_ ? colors::GREEN : colors::RED;
 
   return QVariant();

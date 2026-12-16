@@ -40,7 +40,7 @@ QVariant DeployerListModel::headerData(int section, Qt::Orientation orientation,
 
 int DeployerListModel::rowCount(const QModelIndex& parent) const
 {
-  if (!parent.isValid() && deployer_info_.root == nullptr)
+  if(!deployer_info_.root || parent.column() > 0)
     return 0;
 
   const auto parentItem = parent.isValid()
@@ -74,7 +74,7 @@ QVariant DeployerListModel::data(const QModelIndex& index, int role) const
   std::shared_ptr<DeployerModInfo> modinfo =
     data->isSeparator
       ? nullptr
-      : reinterpret_pointer_cast<TreeItem<DeployerModInfo>>(entry)->getData();
+      : std::static_pointer_cast<DeployerModInfo>(data);
   if (role == Qt::CheckStateRole)
   {
     if (index.column() == name_col && !data->isSeparator)
@@ -168,8 +168,9 @@ QVariant DeployerListModel::data(const QModelIndex& index, int role) const
 
 void DeployerListModel::setDeployerInfo(const DeployerInfo& info)
 {
-  emit layoutAboutToBeChanged();
+  beginResetModel();
   deployer_info_ = info;
+  text_colors_.clear();
   for(int group = 0; group < info.conflict_groups.size(); group++)
   {
     for(int mod_id : info.conflict_groups[group])
@@ -180,7 +181,7 @@ void DeployerListModel::setDeployerInfo(const DeployerInfo& info)
       text_colors_[mod_id] = color;
     }
   }
-  emit layoutChanged();
+  endResetModel();
 }
 
 bool DeployerListModel::hasSeparateDirs() const
@@ -224,54 +225,74 @@ QModelIndex DeployerListModel::parent(const QModelIndex &index) const
   ? createIndex(parentItem->row(), 0, parentItem.get()) : QModelIndex{};
 }
 
-bool DeployerListModel::hasChildren(const QModelIndex &parent = QModelIndex()) const
+bool DeployerListModel::hasChildren(const QModelIndex& parent) const
 {
-  if (deployer_info_.supports_expandable) {
-    if (parent.isValid()) {
-      auto item = static_cast<TreeItem<DeployerModInfo> *>(parent.internalPointer());
-      if (item != nullptr && item->getData()->isSeparator) {
-        return true;
-      }
-      return false;
-    } else {
-      return true;
-    }
-  } else {
-    if (!parent.isValid()) {
-      return true;
-    } else {
-      return false;
-    }
-  }
+  return rowCount(parent) > 0;
 }
 
-bool DeployerListModel::setData(const QModelIndex &index, const QVariant &value, int role)
+bool DeployerListModel::setData(const QModelIndex& index, const QVariant& value, int role)
 {
-    if (role != Qt::EditRole && role != Qt::CheckStateRole)
-        return false;
+  if(index.model() != this || index.column() != name_col)
+    return false;
+  const auto item = qModelIndexToShared<TreeItem<DeployerEntry>>(index)->getData();
+  if(role == Qt::CheckStateRole && !item->isSeparator)
+  {
+    const auto mod = std::static_pointer_cast<DeployerModInfo>(item);
+    const bool enabled = value.toInt() == Qt::Checked;
+    if(enabled == mod->enabled)
+      return false;
+    mod->enabled = enabled;
+    emit dataChanged(index, index, { Qt::CheckStateRole, mod_status_role });
+    emit modStatusChanged(deployer_info_.is_autonomous ? index.row() : mod->id, enabled);
+    return true;
+  }
+  if(role != Qt::EditRole || !item->isSeparator)
+    return false;
+  item->name = value.toString().toStdString();
+  emit dataChanged(index, index, { Qt::DisplayRole, Qt::EditRole });
+  emit orderChanged();
+  return true;
+}
 
-    auto item = qModelIndexToShared<TreeItem<DeployerEntry>>(index)->getData();
-    if (role == Qt::CheckStateRole) {
-      auto state = static_cast<Qt::CheckState>(value.toInt());
-      auto modinfo = qModelIndexToShared<TreeItem<DeployerModInfo>>(index)->getData();
-      modinfo->enabled = (state == Qt::Checked);
-      return true;
-    } else
-      item->name = value.toString().toStdString();
-    emit dataChanged(index, index, {Qt::DisplayRole, Qt::EditRole, Qt::CheckStateRole});
+bool DeployerListModel::moveRows(const QModelIndex& source_parent, int row, int count,
+                                 const QModelIndex& destination_parent, int position)
+{
+  const auto valid_parent = [this](const QModelIndex& index) {
+    return !index.isValid() ||
+           (index.model() == this && index.column() == 0 && isSeparator(index));
+  };
+  if(!deployer_info_.supports_reordering || count != 1 || !valid_parent(source_parent) ||
+     !valid_parent(destination_parent) || row < 0 || row >= rowCount(source_parent) ||
+     position < 0 || position > rowCount(destination_parent) ||
+     (source_parent == destination_parent && (position == row || position == row + 1)))
+    return false;
 
-    return value.toString() == item->name.c_str();
+  const auto source = source_parent.isValid()
+    ? qModelIndexToShared<TreeItem<DeployerEntry>>(source_parent) : deployer_info_.root;
+  const auto destination = destination_parent.isValid()
+    ? qModelIndexToShared<TreeItem<DeployerEntry>>(destination_parent) : deployer_info_.root;
+  for(auto parent = destination; parent; parent = parent->parent())
+    if(parent == source->child(row))
+      return false;
+  if(!beginMoveRows(source_parent, row, row, destination_parent, position))
+    return false;
+  source->moveChild(row, destination, position);
+  endMoveRows();
+  if(deployer_info_.is_autonomous)
+    emit pluginMoved(row, position > row ? position - 1 : position);
+  else
+    emit orderChanged();
+  return true;
 }
 
 void DeployerListModel::addSeparator()
 {
-  emit layoutAboutToBeChanged();
-  if (deployer_info_.supports_expandable) {
-    this->deployer_info_.root->emplace_back(
-      std::make_shared<DeployerEntry>(true, "Separator")
-    );
-  }
-  emit layoutChanged();
+  if(!deployer_info_.supports_expandable || !deployer_info_.root)
+    return;
+  const int row = rowCount();
+  beginInsertRows({}, row, row);
+  deployer_info_.root->emplace_back(std::make_shared<DeployerEntry>(true, "Separator"));
+  endInsertRows();
 }
 
 // fork #10: returns whether the given index points at a separator entry.
@@ -296,16 +317,9 @@ void DeployerListModel::removeSeparator(const QModelIndex& index)
   if (parent == nullptr)
     return;
 
-  emit layoutAboutToBeChanged();
-
-  // TreeItem::remove() extracts the separator, steals its children (moving them out of
-  // the separator), erases the separator, then re-inserts those children at the
-  // separator's former position with their parent pointer fixed up to the separator's
-  // parent. This is exactly "promote children up one level, preserving order" and is
-  // safe when the separator has no children. The child mods themselves are not deleted.
+  beginResetModel();
   parent->remove(separator);
-
-  emit layoutChanged();
+  endResetModel();
 }
 
 Qt::ItemFlags DeployerListModel::flags(const QModelIndex &index) const
@@ -326,7 +340,7 @@ QStringList DeployerListModel::collectTags(std::shared_ptr<TreeItem<DeployerEntr
   QStringList tags;
   auto info = item->getData();
   if (!info->isSeparator) {
-    auto modinfo = reinterpret_pointer_cast<TreeItem<DeployerModInfo>>(item)->getData();
+    auto modinfo = std::static_pointer_cast<DeployerModInfo>(info);
     for(const auto& tag : modinfo->auto_tags)
       tags.push_back(tag.c_str());
     for(const auto& tag : modinfo->manual_tags)

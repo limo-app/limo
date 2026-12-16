@@ -41,9 +41,7 @@ protected:
   /*!
    * \brief Gets called when the mouse has been released while in this widget.
    *
-   * Implements drag and drop and emits \ref modMoved. Resets cursor style to default.
-   * If the mouse was released on column 0 and the same row on which it was pressed:
-   * Emits \ref modStatusChanged.
+   * Moves rows through the source model.
    * \param event The source event.
    */
   void mouseReleaseEvent(QMouseEvent* event) override;
@@ -55,21 +53,13 @@ protected:
    * \param event The source event.
    */
   void mouseMoveEvent(QMouseEvent* event) override;
-  void dataChanged(const QModelIndex &topLeft, const QModelIndex &bottomRight, const QVector<int> &roles) override;
   void mouseDoubleClickEvent(QMouseEvent* event) override;
 
 private:
   /*! \brief Toggles drag and drop support. */
   bool enable_drag_reorder_ = false;
+  QPoint drag_start_;
   void onExpanded(const QModelIndex &);
   void onCollapsed(const QModelIndex &);
   void expandSeparators(const QModelIndex & = QModelIndex());
-
-signals:
-  /*!
-   * \brief Signals a mod has been dragged to a new position.
-   * \param Original mod row.
-   * \param New mod row.
-   */
-  void modMoved();
 };

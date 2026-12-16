@@ -728,6 +728,12 @@ void ApplicationManager::exportModArchive(int app_id, int mod_id, std::filesyste
   emit completedOperations("Mod exported");
 }
 
+void ApplicationManager::movePlugin(int app_id, int deployer, int from, int to)
+{
+  if(appIndexIsValid(app_id) && deployerIndexIsValid(app_id, deployer))
+    handleExceptions<&ModdedApplication::movePlugin>(app_id, deployer, from, to);
+}
+
 void ApplicationManager::commitChanges(int app_id, int deployer)
 {
   if(appIndexIsValid(app_id) && deployerIndexIsValid(app_id, deployer))
@@ -2114,25 +2120,23 @@ AppInfo ApplicationManager::getCliAppInfo(int app_id) const
   return apps_[app_id].getAppInfo();
 }
 
-std::vector<std::tuple<int, bool>> ApplicationManager::getCliLoadorder(int app_id,
-                                                                        int deployer) const
+std::vector<std::tuple<int, bool, std::string>> ApplicationManager::getCliLoadorder(
+  int app_id, int deployer)
 {
-  if(app_id < 0 || app_id >= static_cast<int>(apps_.size()))
+  if(app_id < 0 || app_id >= static_cast<int>(apps_.size()) ||
+     deployer < 0 || deployer >= apps_[app_id].getNumDeployers())
     return {};
-  if(deployer < 0 || deployer >= apps_[app_id].getNumDeployers())
-    return {};
-  // getLoadorder now returns a DeployerEntry tree; flatten it to (mod id, enabled) pairs,
-  // skipping separators/root (fork #44 CLI; adapted to the tree-based loadorder API).
-  std::vector<std::tuple<int, bool>> result;
-  auto root = apps_[app_id].getLoadorder(deployer);
-  for(const auto& weak : root->getTraversalItems())
+  const auto info = apps_[app_id].getDeployerInfo(deployer);
+  std::vector<std::tuple<int, bool, std::string>> result;
+  for(const auto& weak : info.root->getTraversalItems())
   {
-    auto entry = weak.lock();
+    const auto entry = weak.lock();
     if(!entry || entry->isSeparator)
       continue;
-    // Non-separator entries are DeployerModInfo (DeployerEntry isn't polymorphic, so cast statically).
-    auto mod = std::static_pointer_cast<DeployerModInfo>(entry);
-    result.emplace_back(mod->id, mod->enabled != 0);
+    const auto mod = std::static_pointer_cast<DeployerModInfo>(entry);
+    // Autonomous deployers accept row numbers, even when several plugins share a source mod.
+    const int id = info.is_autonomous ? static_cast<int>(result.size()) : mod->id;
+    result.emplace_back(id, mod->enabled, mod->name);
   }
   return result;
 }

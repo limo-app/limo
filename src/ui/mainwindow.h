@@ -1536,13 +1536,13 @@ private slots:
    */
   void setBulkModStatus(bool status);
   /*! \brief Enables all currently selected mods in every deployer they belong to. */
-  void on_actionBulk_Enable_triggered();
+  void onBulkEnable();
   /*! \brief Disables all currently selected mods in every deployer they belong to. */
-  void on_actionBulk_Disable_triggered();
+  void onBulkDisable();
   /*! \brief Prompts for a manual tag and adds it to all currently selected mods. */
-  void on_actionBulk_Add_Tag_triggered();
+  void onBulkAddTag();
   /*! \brief Prompts for a manual tag and removes it from all currently selected mods. */
-  void on_actionBulk_Remove_Tag_triggered();
+  void onBulkRemoveTag();
 
 signals:
   /*!

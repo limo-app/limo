@@ -655,8 +655,6 @@ void MainWindow::setupConnections()
           app_manager_, &ApplicationManager::deployRedMods);
   connect(app_manager_, &ApplicationManager::sendGameToolResult,
           this, &MainWindow::onGameToolResult);
-  connect(ui->deployer_list, &DeployerListView::modMoved,
-          this, &MainWindow::onModMoved);
   connect(this, &MainWindow::extractArchive,
           app_manager_, &ApplicationManager::extractArchive);
   connect(app_manager_, &ApplicationManager::extractionComplete,
@@ -665,8 +663,7 @@ void MainWindow::setupConnections()
           this, &MainWindow::onReceiveLogMessage);
   connect(ui->deployer_list, &ModListView::modAdded,
           this, &MainWindow::onModAdded);
-  connect(ui->deployer_list, &ModListView::modStatusChanged,
-          this, &MainWindow::onDeployerBoxChange);
+  connect(this, &MainWindow::changeLoadorder, app_manager_, &ApplicationManager::movePlugin);
   connect(version_deledate_, &VersionBoxDelegate::modVersionChanged,
           this, &MainWindow::onModVersionEdited);
   connect(version_deledate_, &VersionBoxDelegate::activeGroupMemberChanged,
@@ -847,6 +844,13 @@ void MainWindow::setupLists()
 
   // deployer list
   deployer_model_ = new DeployerListModel(this);
+  connect(deployer_model_, &DeployerListModel::modStatusChanged,
+          this, &MainWindow::onDeployerBoxChange);
+  connect(deployer_model_, &DeployerListModel::orderChanged, this, &MainWindow::onModMoved);
+  connect(deployer_model_, &DeployerListModel::pluginMoved, this, [this](int from, int to) {
+    emit changeLoadorder(currentApp(), currentDeployer(), from, to);
+    emit getDeployerInfo(currentApp(), currentDeployer());
+  });
   deployer_list_proxy_ = new DeployerListProxyModel(ui->deployer_list_row_count_label, this);
   deployer_list_cell_delegate_ = new TableCellDelegate(deployer_list_proxy_, ui->deployer_list);
   ui->deployer_list->setItemDelegateForColumn(DeployerListModel::name_col,
@@ -983,19 +987,19 @@ void MainWindow::setupMenus()
 
   bulk_enable_action_ = new QAction("Enable selected mods", this);
   bulk_enable_action_->setIcon(QIcon::fromTheme("checkbox"));
-  connect(bulk_enable_action_, &QAction::triggered, this, &MainWindow::on_actionBulk_Enable_triggered);
+  connect(bulk_enable_action_, &QAction::triggered, this, &MainWindow::onBulkEnable);
   bulk_disable_action_ = new QAction("Disable selected mods", this);
   connect(
-    bulk_disable_action_, &QAction::triggered, this, &MainWindow::on_actionBulk_Disable_triggered);
+    bulk_disable_action_, &QAction::triggered, this, &MainWindow::onBulkDisable);
   bulk_add_tag_action_ = new QAction("Add tag to selected mods", this);
   bulk_add_tag_action_->setIcon(QIcon::fromTheme("tag"));
   connect(
-    bulk_add_tag_action_, &QAction::triggered, this, &MainWindow::on_actionBulk_Add_Tag_triggered);
+    bulk_add_tag_action_, &QAction::triggered, this, &MainWindow::onBulkAddTag);
   bulk_remove_tag_action_ = new QAction("Remove tag from selected mods", this);
   connect(bulk_remove_tag_action_,
           &QAction::triggered,
           this,
-          &MainWindow::on_actionBulk_Remove_Tag_triggered);
+          &MainWindow::onBulkRemoveTag);
   QList<QAction*> bulk_actions{
     bulk_enable_action_, bulk_disable_action_, bulk_add_tag_action_, bulk_remove_tag_action_
   };
@@ -2340,11 +2344,11 @@ void MainWindow::onGetDeployerInfo(DeployerInfo depl_info)
     }
     else
     {
-      for(int i = 0; i < deployer_list_menu_->actions().size(); i++)
+      for(auto* action : actions)
       {
-        if(actions[i]->text().compare(name.c_str(), Qt::CaseInsensitive) > 0)
+        if(action->text().compare(name.c_str(), Qt::CaseInsensitive) > 0)
         {
-          deployer_list_menu_->insertAction(actions[i], deployer_mod_actions_.back());
+          deployer_list_menu_->insertAction(action, deployer_mod_actions_.back());
           action_inserted = true;
           break;
         }
@@ -2993,8 +2997,9 @@ void MainWindow::onAddModAborted(QString temp_dir)
 
 void MainWindow::onModMovedTo(int from, int to)
 {
-  emit changeLoadorder(currentApp(), currentDeployer(), from, to);
-  emit getDeployerInfo(currentApp(), currentDeployer());
+  const auto index = deployer_list_proxy_->mapToSource(ui->deployer_list->currentIndex());
+  if(index.isValid() && index.row() == from)
+    deployer_model_->moveRow(index.parent(), from, index.parent(), to > from ? to + 1 : to);
 }
 
 void MainWindow::onExtractionComplete(ImportModInfo info)
@@ -3754,10 +3759,12 @@ void MainWindow::on_actionmove_mod_triggered()
   if(deployer_model_->rowCount() == 0)
     return;
   auto index = deployer_list_proxy_->mapToSource(ui->deployer_list->currentIndex());
+  if(!index.isValid())
+    return;
   MoveModDialog dialog =
     MoveModDialog(deployer_model_->data(index, ModListModel::mod_name_role).toString(),
                   index.row(),
-                  deployer_model_->rowCount());
+                  deployer_model_->rowCount(index.parent()));
   connect(&dialog, &MoveModDialog::modMovedTo, this, &MainWindow::onModMovedTo);
   dialog.exec();
 }
@@ -4588,17 +4595,17 @@ void MainWindow::setBulkModStatus(bool status)
   emit getDeployerInfo(app_id, currentDeployer());
 }
 
-void MainWindow::on_actionBulk_Enable_triggered()
+void MainWindow::onBulkEnable()
 {
   setBulkModStatus(true);
 }
 
-void MainWindow::on_actionBulk_Disable_triggered()
+void MainWindow::onBulkDisable()
 {
   setBulkModStatus(false);
 }
 
-void MainWindow::on_actionBulk_Add_Tag_triggered()
+void MainWindow::onBulkAddTag()
 {
   if(ui->app_selection_box->count() == 0 || ui->deployer_selection_box->count() == 0)
     return;
@@ -4617,7 +4624,7 @@ void MainWindow::on_actionBulk_Add_Tag_triggered()
   emit getDeployerInfo(currentApp(), currentDeployer());
 }
 
-void MainWindow::on_actionBulk_Remove_Tag_triggered()
+void MainWindow::onBulkRemoveTag()
 {
   if(ui->app_selection_box->count() == 0 || ui->deployer_selection_box->count() == 0)
     return;
@@ -5792,7 +5799,9 @@ void MainWindow::on_actionAdd_to_Ignore_List_triggered()
 {
   const auto index =
     deployer_list_proxy_->mapToSource(ui->deployer_list->selectionModel()->currentIndex());
-  int mod_id = deployer_model_->data(index, ModListModel::mod_id_role).toInt();
+  if(!index.isValid() || deployer_model_->isSeparator(index))
+    return;
+  const int mod_id = deployer_model_->data(index, ModListModel::mod_id_role).toInt();
   emit addModToIgnoreList(currentApp(), currentDeployer(), mod_id);
   emit getDeployerInfo(currentApp(), currentDeployer());
 }

@@ -210,9 +210,9 @@ public:
    * \brief Returns the load order (mod-id, enabled) for the given deployer directly.
    * \param app_id Target application.
    * \param deployer Target deployer.
-   * \return Vector of (mod_id, enabled) tuples.
+   * \return Vector of (mod ID or autonomous row, enabled, name) tuples.
    */
-  std::vector<std::tuple<int, bool>> getCliLoadorder(int app_id, int deployer) const;
+  std::vector<std::tuple<int, bool, std::string>> getCliLoadorder(int app_id, int deployer);
   /*!
    * \brief Returns the modpacks for the given application directly.
    * \param app_id Target application.
@@ -940,6 +940,7 @@ public slots:
    */
   void exportModArchive(int app_id, int mod_id, std::filesystem::path target);
   void commitChanges(int app_id, int deployer);
+  void movePlugin(int app_id, int deployer, int from, int to);
   /*!
    * \brief Updates which \ref Deployer "deployer" should manage given mods.
    * \param app_id The target \ref ModdedApplication "application".

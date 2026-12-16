@@ -21,7 +21,7 @@ std::shared_ptr<T> qModelIndexToShared(const QModelIndex &index)
     }
 
     T *typedPtr = static_cast<T*>(rawPtr);
-    return std::shared_ptr<T>(typedPtr, [](T*){});
+    return typedPtr->shared_from_this();
 }
 
 #endif // QMODELINDEXCHECK_H

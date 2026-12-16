@@ -101,12 +101,19 @@ public:
   QModelIndex parent(const QModelIndex &index) const override;
   bool hasChildren(const QModelIndex &parent) const override;
   bool setData(const QModelIndex &index, const QVariant &value, int role) override;
+  bool moveRows(const QModelIndex& source_parent, int row, int count,
+                const QModelIndex& destination_parent, int position) override;
   void addSeparator();
   // fork #10: delete a separator, promoting its children to the separator's parent level.
   void removeSeparator(const QModelIndex& index);
   // fork #10: convenience query so the UI can enable/disable a separator context action.
   bool isSeparator(const QModelIndex& index) const;
   Qt::ItemFlags flags(const QModelIndex &index) const override;
+
+signals:
+  void modStatusChanged(int id, bool enabled);
+  void orderChanged();
+  void pluginMoved(int from, int to);
 
 private:
   /*! \brief Contains all mods managed by this model. */
