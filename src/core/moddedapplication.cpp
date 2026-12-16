@@ -9,6 +9,7 @@
 #include "parseerror.h"
 #include "pathutils.h"
 #include "reversedeployer.h"
+#include "plugindeployer.h"
 #ifdef LIMO_WITH_LOOT
 #include "lootdeployer.h" // fork #212
 #endif
@@ -200,8 +201,8 @@ void ModdedApplication::installMod(const ImportModInfo& info)
   }
 
   for(int deployer : info.deployers)
-    addModToDeployer(deployer, mod_id, info.enabled,
-                     &progress_node.child(info.target_group_id >= 0 ? 2 : 1));
+    addModToDeployer(deployer, mod_id, true,
+                     &progress_node.child(info.target_group_id >= 0 ? 2 : 1), info.enabled);
 
   for(auto& tag : auto_tags_)
     tag.updateMods(staging_dir_, std::vector<int>{ mod_id });
@@ -480,6 +481,12 @@ bool ModdedApplication::mergeMods(const std::vector<int>& source_mod_ids, int ta
   return true;
 }
 
+void ModdedApplication::movePlugin(int deployer, int from, int to)
+{
+  if(auto* plugins = dynamic_cast<PluginDeployer*>(deployers_.at(deployer).get()))
+    plugins->movePlugin(from, to);
+}
+
 void ModdedApplication::commitChanges()
 {
   updateSettings(true);
@@ -488,13 +495,14 @@ void ModdedApplication::commitChanges()
 void ModdedApplication::addModToDeployer(int deployer,
                                          int mod_id,
                                          bool update_conflicts,
-                                         std::optional<ProgressNode*> progress_node)
+                                         std::optional<ProgressNode*> progress_node,
+                                         bool enabled)
 {
   if(deployer < 0 || deployer >= (int)deployers_.size())
     throw std::runtime_error("Error: Invalid deployer index: " + std::to_string(deployer));
   if(!deployers_[deployer]->isAutonomous())
   {
-    const bool was_added = deployers_[deployer]->addMod(mod_id);
+    const bool was_added = deployers_[deployer]->addMod(mod_id, enabled, false);
     ProgressNode node(progress_callback_);
     if(update_conflicts && was_added)
       deployers_[deployer]->updateConflictGroups(progress_node ? progress_node : &node);
@@ -563,10 +571,12 @@ void ModdedApplication::setModStatus(int deployer, int mod_id, bool status)
 
 void ModdedApplication::setModStatusAcrossDeployers(int source_deployer, int mod_id, bool status)
 {
-  // Always apply to the deployer the toggle originated from to preserve the previous
-  // single-deployer behavior, even if (for some reason) it does not report hasMod.
-  if(source_deployer >= 0 && source_deployer < static_cast<int>(deployers_.size()))
-    deployers_[source_deployer]->setModStatus(mod_id, status);
+  if(source_deployer < 0 || source_deployer >= static_cast<int>(deployers_.size()))
+    return;
+  deployers_[source_deployer]->setModStatus(mod_id, status);
+  // Autonomous rows are local indices and can coincide with unrelated mod IDs.
+  if(deployers_[source_deployer]->isAutonomous())
+    return;
   // Mirror the new status onto every other non-autonomous deployer that contains the same mod
   // id. Autonomous deployers (e.g. plugin/LOOT/reverse deployers) manage their own mod set and
   // are intentionally skipped here, mirroring uninstallMods().
@@ -1296,7 +1306,7 @@ void ModdedApplication::addProfile(const EditProfileInfo& info)
 
 void ModdedApplication::removeProfile(int profile)
 {
-  if(profile < 0 || profile >= profile_names_.size())
+  if(profile < 0 || profile >= profile_names_.size() || profile_names_.size() == 1)
     return;
   for(const auto& deployer : deployers_)
     deployer->removeProfile(profile);
@@ -1459,7 +1469,8 @@ void ModdedApplication::removeModFromGroup(int mod_id,
       deployers_[depl]->setProfile(current_profile_);
     }
 
-    ProgressNode node = progress_node ? **progress_node : ProgressNode(progress_callback_);
+    std::optional<ProgressNode> root;
+    ProgressNode& node = progress_node ? **progress_node : root.emplace(progress_callback_);
     if(!update_conflicts)
     {
       node.setTotalSteps(1);
@@ -1677,8 +1688,7 @@ DeployerInfo ModdedApplication::getDeployerInfo(int deployer)
 {
   if(deployer < 0 || deployer >= (int)deployers_.size())
     throw std::runtime_error("Error: Invalid deployer index: " + std::to_string(deployer));
-  auto root = std::make_shared<TreeItem<DeployerEntry>>(std::make_shared<DeployerEntry>(true, "Root"));
-  if(!(deployers_[deployer]->isAutonomous()))
+  if(!deployers_[deployer]->isAutonomous())
   {
     std::map<std::string, int> mods_per_tag;
     for(const auto& tag : manual_tags_)
@@ -1689,8 +1699,10 @@ DeployerInfo ModdedApplication::getDeployerInfo(int deployer)
     mod_names.reserve(loadorder->size());
     for(auto& entry_weak : loadorder->getTraversalItems())
     {
-      auto entry = static_pointer_cast<DeployerModInfo>(entry_weak.lock());
-      if (entry->isSeparator) continue;
+      const auto data = entry_weak.lock();
+      if(!data || data->isSeparator)
+        continue;
+      const auto entry = std::static_pointer_cast<DeployerModInfo>(data);
       auto mod_iter =
         std::ranges::find_if(installed_mods_, [&entry](auto& mod) { return mod.id == entry->id; });
       if(mod_iter == installed_mods_.end()) // load order references an uninstalled mod (desync)
@@ -1698,6 +1710,8 @@ DeployerInfo ModdedApplication::getDeployerInfo(int deployer)
       auto mod_name = mod_iter->name;
       entry->name = mod_name;
       mod_names.push_back(mod_name);
+      entry->manual_tags.clear();
+      entry->auto_tags.clear();
       if(manual_tag_map_.contains(entry->id))
       {
         auto map = manual_tag_map_.at(entry->id);
@@ -1746,34 +1760,27 @@ DeployerInfo ModdedApplication::getDeployerInfo(int deployer)
   }
   else
   {
-    auto loadorder = *deployers_[deployer]->getLoadorder();
+    const auto order = deployers_[deployer]->getLoadorder();
+    auto& loadorder = *order;
     std::vector<std::string> mod_names;
-    if(deployers_[deployer]->idsAreSourceReferences())
+    const auto names = deployers_[deployer]->getModNames();
+    const auto tags = deployers_[deployer]->getAutoTags();
+    const bool show_sources = deployers_[deployer]->idsAreSourceReferences();
+    for(int i = 0; i < loadorder.size(); i++)
     {
-      mod_names.reserve(loadorder.size());
-      auto names = deployers_[deployer]->getModNames();
-      for(int i = 0; i < loadorder.size(); i++)
+      const auto data = loadorder[i]->getData();
+      if(data->isSeparator)
+        continue;
+      const auto mod = std::static_pointer_cast<DeployerModInfo>(data);
+      if(i < names.size())
+        mod->name = names[i];
+      if(i < tags.size())
+        mod->auto_tags = tags[i];
+      if(show_sources)
       {
-        int id = loadorder[i]->getData()->id;
-        auto mod_info = static_pointer_cast<DeployerModInfo>(loadorder[i]->getData());
-        std::string mod_name;
-        if(id == -1)
-        {
-          mod_name = "Vanilla";
-          mod_names.push_back(mod_name);
-          auto item = make_shared<DeployerModInfo>(false, names[i], mod_name, mod_info->id, mod_info->enabled);
-          root->emplace_back(item);
-          continue;
-        }
-        auto iter =
-          std::ranges::find_if(installed_mods_, [id = id](auto& mod) { return mod.id == id; });
-        if(iter == installed_mods_.end())
-          mod_name = "Vanilla";
-        else
-          mod_name = iter->name;
-        mod_names.push_back(mod_name);
-        auto item = make_shared<DeployerModInfo>(false, names[i], mod_name, mod_info->id, mod_info->enabled);
-        root->emplace_back(item);
+        const auto source = str::find(installed_mods_, mod->id, &Mod::id);
+        mod->sourceName = source == installed_mods_.end() ? "Vanilla" : source->name;
+        mod_names.push_back(mod->sourceName);
       }
     }
     bool separate_dirs = false;
@@ -1787,8 +1794,8 @@ DeployerInfo ModdedApplication::getDeployerInfo(int deployer)
     return {
              deployers_[deployer]->getConflictGroups(),
              true,
-             {},
-             std::move(root),
+             deployers_[deployer]->getAutoTagMap(),
+             order,
              separate_dirs,
              has_ignored_files,
              deployers_[deployer]->supportsSorting(),
@@ -3064,6 +3071,7 @@ void ModdedApplication::restoreRestorePoint(int index)
 
     // Reuse the same apply path the config load uses for the tree load-order format.
     deployers_[depl]->setLoadorder(filtered);
+    deployers_[depl]->updateConflictGroups();
   }
 
   updateSettings(true);
@@ -3948,10 +3956,11 @@ void ModdedApplication::updateDeployerGroups(std::optional<ProgressNode*> progre
       deployers_[depl]->setProfile(profile);
       std::vector<bool> completed_groups(active_group_members_.size());
       std::fill(completed_groups.begin(), completed_groups.end(), false);
-      for(const auto& entry_weak : *deployers_[depl]->getLoadorder())
+      const auto order = deployers_[depl]->getLoadorder();
+      for(const auto& entry_weak : order->getTraversalItems())
       {
         auto entry = entry_weak.lock();
-        if(!group_map_.contains(entry->id))
+        if(!entry || entry->isSeparator || !group_map_.contains(entry->id))
           continue;
         const int group = group_map_[entry->id];
         if(!completed_groups[group])
@@ -4011,9 +4020,9 @@ void ModdedApplication::splitMod(int mod_id, int deployer)
     if(!target_depl_path.ends_with("/"))
       target_depl_path += "/";
     const auto pos = cur_depl_path.find(target_depl_path);
-    if(pos != std::string::npos)
+    if(pos == 0 && cur_depl_path.size() > target_depl_path.size())
     {
-      std::string sub_dir = cur_depl_path.substr(pos + target_depl_path.size());
+      std::string sub_dir = cur_depl_path.substr(target_depl_path.size());
       if(sub_dir.starts_with("/"))
         sub_dir = sub_dir.substr(1);
       managed_sub_dirs[i] = sub_dir;
@@ -4034,6 +4043,7 @@ void ModdedApplication::splitMod(int mod_id, int deployer)
 
     ImportModInfo info;
     info.deployers = { depl };
+    info.enabled = deployers_[deployer]->getModStatus(mod_id).value_or(true);
     info.target_group_id = -1;
     auto iter =
       str::find_if(installed_mods_, [mod_id](const auto& mod) { return mod.id == mod_id; });
@@ -4369,10 +4379,10 @@ std::unordered_set<int> ModdedApplication::getEnabledModIds() const
       continue;
     for(const auto& entry_weak : *depl->getLoadorder())
     {
-      auto entry = std::static_pointer_cast<DeployerModInfo>(entry_weak.lock());
+      const auto entry = entry_weak.lock();
       if(!entry || entry->isSeparator)
         continue;
-      if(entry->enabled)
+      if(std::static_pointer_cast<DeployerModInfo>(entry)->enabled)
         enabled.insert(entry->id);
     }
   }
@@ -4388,7 +4398,7 @@ std::unordered_set<int> ModdedApplication::getDeployedModIds() const
       continue;
     for(const auto& entry_weak : *depl->getLoadorder())
     {
-      auto entry = std::static_pointer_cast<DeployerModInfo>(entry_weak.lock());
+      const auto entry = entry_weak.lock();
       if(!entry || entry->isSeparator)
         continue;
       present.insert(entry->id);
@@ -4500,10 +4510,11 @@ std::vector<std::pair<int, sfs::path>> ModdedApplication::getEnabledModPathsInLo
   std::vector<std::pair<int, sfs::path>> result;
   if(deployer < 0 || deployer >= static_cast<int>(deployers_.size()))
     return result;
-  for(const auto& entry_weak : deployers_[deployer]->getLoadorder()->getTraversalItems())
+  const auto order = deployers_[deployer]->getLoadorder();
+  for(const auto& entry_weak : order->getTraversalItems())
   {
-    const auto entry = std::static_pointer_cast<DeployerModInfo>(entry_weak.lock());
-    if(!entry || entry->isSeparator || !entry->enabled)
+    const auto entry = entry_weak.lock();
+    if(!entry || entry->isSeparator || !std::static_pointer_cast<DeployerModInfo>(entry)->enabled)
       continue;
     result.emplace_back(entry->id, staging_dir_ / std::to_string(entry->id));
   }

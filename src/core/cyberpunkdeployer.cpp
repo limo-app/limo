@@ -280,8 +280,8 @@ std::vector<int> CyberpunkDeployer::getEnabledModIds()
   std::vector<int> mod_ids{};
   for(const auto& entry_weak : getLoadorder()->getTraversalItems())
   {
-    const auto entry = std::static_pointer_cast<DeployerModInfo>(entry_weak.lock());
-    if(entry && !entry->isSeparator && entry->enabled)
+    const auto entry = entry_weak.lock();
+    if(entry && !entry->isSeparator && std::static_pointer_cast<DeployerModInfo>(entry)->enabled)
       mod_ids.push_back(entry->id);
   }
   return mod_ids;

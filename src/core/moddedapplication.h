@@ -174,17 +174,20 @@ public:
    */
   bool mergeMods(const std::vector<int>& source_mod_ids, int target_mod_id);
   void commitChanges();
+  void movePlugin(int deployer, int from, int to);
   /*!
    * \brief Appends a new mod to the load order for given Deployer.
    * \param deployer The target Deployer
    * \param mod_id Id of the mod to be added.
    * \param update_conflicts Updates the target deployers conflict groups only if this is true.
    * \param progress_node Used to inform about the current progress.
+   * \param enabled Initial status of a newly added mod.
    */
   void addModToDeployer(int deployer,
                         int mod_id,
                         bool update_conflicts = true,
-                        std::optional<ProgressNode*> progress_node = {});
+                        std::optional<ProgressNode*> progress_node = {},
+                        bool enabled = true);
   /*!
    * \brief Removes a mod from the load order for given Deployer.
    * \param deployer The target Deployer

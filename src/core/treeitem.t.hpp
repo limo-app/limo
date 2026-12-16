@@ -36,26 +36,25 @@ int TreeItem<T>::childCount() const
 template <typename T>
 int TreeItem<T>::row() const
 {
-  if (!m_parentItem)
+  const auto parent = m_parentItem.lock();
+  if(!parent)
     return 0;
-  const auto it = std::find_if(m_parentItem->m_childItems.cbegin(), m_parentItem->m_childItems.cend(),
-                                       [this](const auto& treeItem) {
-                                       return treeItem.get() == this;
-                                       });
-
-  if (it != m_parentItem->m_childItems.cend())
-    return std::distance(m_parentItem->m_childItems.cbegin(), it);
+  const auto& children = parent->m_childItems;
+  const auto it = std::find_if(children.begin(), children.end(),
+                               [this](const auto& child) { return child.get() == this; });
+  if(it != children.end())
+    return std::distance(children.begin(), it);
   return -1;
 }
 
 template <typename T>
 std::shared_ptr<TreeItem<T>> TreeItem<T>::parent()
 {
-    return m_parentItem;
+  return m_parentItem.lock();
 }
 
 template <typename T>
-bool TreeItem<T>::setData(std::unique_ptr<T> value)
+bool TreeItem<T>::setData(std::shared_ptr<T> value)
 {
   itemData = std::move(value);
   markDirty();
@@ -129,8 +128,13 @@ template <typename T>
 void TreeItem<T>::swapNodes(std::shared_ptr<TreeItem<T>> nodeA, std::shared_ptr<TreeItem<T>> nodeB) {
   if (nodeA->isAncestor(nodeB) || nodeB->isAncestor(nodeA))
     throw std::logic_error("Cannot swap nodes that are ancestors of each other");
-  std::swap(nodeA, nodeB);
-  markDirty();
+  const auto parent_a = nodeA->parent();
+  const auto parent_b = nodeB->parent();
+  if(!parent_a || !parent_b)
+    throw std::logic_error("Cannot swap a root node");
+  std::swap(parent_a->m_childItems.at(nodeA->row()), parent_b->m_childItems.at(nodeB->row()));
+  nodeA->setParent(parent_b);
+  nodeB->setParent(parent_a);
 }
 
 template <typename T>
@@ -149,53 +153,36 @@ void TreeItem<T>::insert(int position, std::shared_ptr<TreeItem> item) {
 
 template <typename T>
 void TreeItem<T>::remove(std::weak_ptr<TreeItem<T>> child) {
-  auto childPtr = child.lock();
-  if (!childPtr) {
-    auto it = std::find_if(m_childItems.begin(), m_childItems.end(),
-                          [](const auto& ptr) { return ptr.get() == nullptr; });
-    if (it != m_childItems.end()) {
-      m_childItems.erase(it);
-    }
-    markDirty();
+  const auto item = child.lock();
+  auto it = std::find(m_childItems.begin(), m_childItems.end(), item);
+  if(it == m_childItems.end())
     return;
-  }
 
-  auto it = std::find_if(m_childItems.begin(), m_childItems.end(),
-                         [childPtr](const auto& ptr) { return ptr == childPtr; });
-  if (it != m_childItems.end()) {
-    // 2. Extract the doomed child
-    auto doomedChild = std::move(*it);
-
-    // 3. Steal its children (they're now orphaned)
-    auto orphans = std::move(doomedChild->m_childItems);
-
-    // 4. Remove the child (will be destroyed here)
-    m_childItems.erase(it);
-
-    // 5. Adopt orphans at same position
-    m_childItems.insert(it,
-                        std::make_move_iterator(orphans.begin()),
-                        std::make_move_iterator(orphans.end()));
-
-    // 6. Update parent pointers
-    for (auto& adopted : orphans) {
-      adopted->setParent(this->shared_from_this());
-    }
-    markDirty();
-  }
+  auto children = std::move(item->m_childItems);
+  for(auto& adopted : children)
+    adopted->m_parentItem = this->shared_from_this();
+  it = m_childItems.erase(it);
+  m_childItems.insert(it, children.begin(), children.end());
+  item->m_parentItem.reset();
+  item->markDirty();
+  markDirty();
 }
 
 template <typename T>
-std::shared_ptr<TreeItem<T>> TreeItem<T>::markNull(std::shared_ptr<TreeItem<T>> item) {
-  if (dirty) refresh();
-  auto it = std::find_if(m_childItems.begin(), m_childItems.end(),
-                         [item](const auto& ptr) { return ptr.get() == item.get(); });
-  if (it != m_childItems.end()) {
-    markDirty();
-    return std::move(*it);
-  } else {
-    return nullptr;
-  }
+void TreeItem<T>::moveChild(int row, std::shared_ptr<TreeItem<T>> destination, int position)
+{
+  auto item = m_childItems.at(row);
+  if(!destination || position < 0 || position > destination->childCount() ||
+     destination->isAncestor(item))
+    throw std::logic_error("Invalid load order move");
+
+  // Qt specifies the destination row before the source row is removed.
+  destination->insert(position, item);
+  if(destination.get() == this && position <= row)
+    row++;
+  m_childItems.erase(m_childItems.begin() + row);
+  item->setParent(destination);
+  markDirty();
 }
 
 template <typename T>
@@ -233,9 +220,8 @@ void TreeItem<T>::refresh() {
 template <typename T>
 void TreeItem<T>::markDirty() {
   dirty = true;
-  if (parent() != nullptr) {
-    parent()->markDirty();
-  }
+  if(auto parent = m_parentItem.lock())
+    parent->markDirty();
 }
 
 template class TreeItem<DeployerEntry>;

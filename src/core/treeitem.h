@@ -5,6 +5,8 @@
 #define TREEITEM_H
 
 #include <json/value.h>
+#include <algorithm>
+#include <memory>
 #include <vector>
 
 template <typename T>
@@ -17,7 +19,7 @@ public:
   std::shared_ptr<TreeItem<T>> parent();
   void setParent(std::shared_ptr<TreeItem<T>> parent);
   int row() const;
-  bool setData(std::unique_ptr<T> value);
+  bool setData(std::shared_ptr<T> value);
   std::shared_ptr<T> getData() const { return itemData; }
   std::vector<std::weak_ptr<TreeItem<T>>> getTraversal() {
     if (dirty) refresh();
@@ -33,7 +35,7 @@ public:
   void insert(int position, std::shared_ptr<TreeItem> item);
   void remove(std::weak_ptr<TreeItem<T>> item);
   void erase(std::weak_ptr<T> item);
-  std::shared_ptr<TreeItem<T>> markNull(std::shared_ptr<TreeItem<T>> item);
+  void moveChild(int row, std::shared_ptr<TreeItem<T>> destination, int position);
   void markDirty();
 
   int size() const {
@@ -66,7 +68,7 @@ public:
 private:
   std::vector<std::shared_ptr<TreeItem<T>>> m_childItems;
   std::shared_ptr<T> itemData;
-  std::shared_ptr<TreeItem<T>> m_parentItem;
+  std::weak_ptr<TreeItem<T>> m_parentItem;
 
   bool dirty = true;
   std::vector<std::weak_ptr<TreeItem<T>>> traversal_cache;

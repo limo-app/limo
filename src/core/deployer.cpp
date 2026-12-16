@@ -89,8 +89,8 @@ std::map<int, unsigned long> Deployer::deploy(std::optional<ProgressNode*> progr
   std::vector<int> loadorder;
   for(auto const& lo : *loadorders_[current_profile_])
   {
-    auto mod_info = std::static_pointer_cast<DeployerModInfo>(lo.lock());
-    if(!mod_info->isSeparator && mod_info->enabled)
+    const auto mod_info = lo.lock();
+    if(mod_info && !mod_info->isSeparator && std::static_pointer_cast<DeployerModInfo>(mod_info)->enabled)
       loadorder.push_back(mod_info->id);
   }
   return deploy(loadorder, progress_node);
@@ -141,8 +141,8 @@ Deployer::DeploymentPlan Deployer::computeDeploymentPlan() const
   std::vector<int> loadorder;
   for(auto const& lo : *loadorders_[current_profile_])
   {
-    auto mod_info = std::static_pointer_cast<DeployerModInfo>(lo.lock());
-    if(mod_info && !mod_info->isSeparator && mod_info->enabled)
+    const auto mod_info = lo.lock();
+    if(mod_info && !mod_info->isSeparator && std::static_pointer_cast<DeployerModInfo>(mod_info)->enabled)
       loadorder.push_back(mod_info->id);
   }
   return computeDeploymentPlan(loadorder);
@@ -197,19 +197,18 @@ void Deployer::setLoadorder(Json::Value entry, std::shared_ptr<TreeItem<Deployer
 
 void Deployer::setLoadorder(Json::Value loadorder)
 {
-  if (!loadorder["children"].isNull() && loadorder["children"].isArray())
-  {
-    for (const auto& entry : loadorder["children"])
-    {
-      setLoadorder(entry, loadorders_[current_profile_]);
-    }
-  }
+  // Restoring a saved order replaces the current tree, including for an empty order.
+  auto root = std::make_shared<TreeItem<DeployerEntry>>(
+    std::make_shared<DeployerEntry>(true, "Root"));
+  if(loadorder["children"].isArray())
+    for(const auto& entry : loadorder["children"])
+      setLoadorder(entry, root);
+  setLoadorder(root);
 }
 
 std::shared_ptr<TreeItem<DeployerEntry>> Deployer::getLoadorder()
 {
-  if(loadorders_.empty() || current_profile_ < 0 || current_profile_ >= loadorders_.size() ||
-     loadorders_[current_profile_]->empty())
+  if(loadorders_.empty() || current_profile_ < 0 || current_profile_ >= loadorders_.size())
     return std::make_shared<TreeItem<DeployerEntry>>(std::make_shared<DeployerEntry>(true, "Root"), nullptr);
   return loadorders_[current_profile_];
 }
@@ -221,7 +220,8 @@ std::string Deployer::getType() const
 
 void Deployer::swapChild(int from_index, int to_index)
 {
-  if(to_index == from_index || to_index < 0 || to_index >= loadorders_[current_profile_]->size())
+  if(from_index < 0 || from_index >= loadorders_[current_profile_]->size() ||
+     to_index == from_index || to_index < 0 || to_index >= loadorders_[current_profile_]->size())
     return;
   loadorders_[current_profile_]->swapChild(from_index, to_index);
 }
@@ -247,7 +247,15 @@ bool Deployer::addMod(int mod_id, bool enabled, bool update_conflicts)
 
 bool Deployer::removeNode(void *node_ptr)
 {
-  auto item = static_cast<TreeItem<DeployerEntry>*>(node_ptr)->shared_from_this();
+  const auto nodes = getLoadorder()->getTraversal();
+  const auto found = str::find_if(nodes, [node_ptr](const auto& node) {
+    return node.lock().get() == node_ptr;
+  });
+  if(found == nodes.end())
+    return false;
+  const auto item = found->lock();
+  if(!item || !item->parent())
+    return false;
   item->parent()->remove(item);
   if(auto_update_conflict_groups_)
     updateConflictGroups();
@@ -302,11 +310,9 @@ std::vector<ConflictInfo> Deployer::getFileConflicts(
   std::vector<int> loadorder;
   for(const auto& entry_weak : loadorders_[current_profile_]->getTraversalItems())
   {
-    auto entry = static_pointer_cast<DeployerModInfo>(entry_weak.lock());
-    if (!entry->isSeparator) {
-      if(entry->enabled || show_disabled)
-        loadorder.push_back(entry->id);
-    }
+    const auto entry = entry_weak.lock();
+    if(!entry->isSeparator && (show_disabled || std::static_pointer_cast<DeployerModInfo>(entry)->enabled))
+      loadorder.push_back(entry->id);
   }
 
   if(progress_node)
@@ -338,7 +344,8 @@ std::vector<ConflictInfo> Deployer::getFileConflicts(
 
 int Deployer::getNumMods()
 {
-  return loadorders_[current_profile_]->size();
+  return std::ranges::count_if(*loadorders_[current_profile_], [](const auto& entry)
+  { return !entry.lock()->isSeparator; });
 }
 
 const std::filesystem::path& Deployer::destPath() const
@@ -358,12 +365,11 @@ std::unordered_set<int> Deployer::getModConflicts(int mod_id,
   std::vector<std::string> mod_files = getModFiles(mod_id, false);
   if(!checkModPathExistsAndMaybeLogError(mod_id))
     return conflicts;
-  auto what = loadorders_[current_profile_];
   if(progress_node)
-    (*progress_node)->setTotalSteps(loadorders_[current_profile_]->size());
+    (*progress_node)->setTotalSteps(getNumMods());
   for(const auto &entry_weak : *loadorders_[current_profile_])
   {
-    auto entry = static_pointer_cast<DeployerModInfo>(entry_weak.lock());
+    const auto entry = entry_weak.lock();
     if(entry->isSeparator || !checkModPathExistsAndMaybeLogError(entry->id))
       continue;
     for(const auto& path : mod_files)
@@ -390,13 +396,20 @@ void Deployer::addProfile(int source)
   }
   else
   {
-    loadorders_.push_back(loadorders_[source]);
+    auto copy = std::make_shared<TreeItem<DeployerEntry>>(
+      std::make_shared<DeployerEntry>(true, "Root"));
+    const auto order = loadorders_[source]->toJson();
+    for(const auto& entry : order["children"])
+      setLoadorder(entry, copy);
+    loadorders_.push_back(std::move(copy));
     conflict_groups_.push_back(conflict_groups_[source]);
   }
 }
 
 void Deployer::removeProfile(int profile)
 {
+  if(profile < 0 || profile >= loadorders_.size() || loadorders_.size() == 1)
+    return;
   loadorders_.erase(loadorders_.begin() + profile);
   conflict_groups_.erase(conflict_groups_.begin() + profile);
   if(profile == current_profile_)
@@ -516,52 +529,38 @@ bool Deployer::swapMod(int old_id, int new_id)
 void Deployer::sortModsByConflicts(std::optional<ProgressNode*> progress_node)
 {
   updateConflictGroups(progress_node);
-  auto new_loadorder = std::make_shared<TreeItem<DeployerEntry>>(std::make_shared<DeployerEntry>(true, "Root"), nullptr);
-  int i = 0;
+  std::vector<int> order;
   for(const auto& group : conflict_groups_[current_profile_])
-  {
-    for(int mod_id : group)
-    {
-      auto iter = str::find_if(*loadorders_[current_profile_],
-                               [mod_id](auto entry) { return entry.lock()->id == mod_id; });
-      if(iter == loadorders_[current_profile_]->end())
-        continue; // conflict group references a mod no longer in the load order (desync)
-      new_loadorder->emplace_back(iter->lock());
-    }
-    i++;
-  }
-  loadorders_[current_profile_] = new_loadorder;
+    order.insert(order.end(), group.begin(), group.end());
+  setLoadorderByModIds(order);
 }
 
 void Deployer::setLoadorderByModIds(const std::vector<int>& ordered_mod_ids)
 {
-  auto new_loadorder = std::make_shared<TreeItem<DeployerEntry>>(
-    std::make_shared<DeployerEntry>(true, "Root"), nullptr);
-  std::set<int> placed;
-  // First, the requested mods in the requested order (only those this deployer actually has).
-  for(int mod_id : ordered_mod_ids)
+  // Reorder only the mod slots so the user's separators and nesting survive a sort.
+  using Node = std::shared_ptr<TreeItem<DeployerEntry>>;
+  std::vector<Node> slots;
+  std::map<int, std::shared_ptr<DeployerEntry>> mods;
+  for(const auto& weak : getLoadorder()->getTraversal())
   {
-    if(placed.contains(mod_id))
-      continue;
-    auto iter = str::find_if(*loadorders_[current_profile_],
-                             [mod_id](auto entry) { return entry.lock()->id == mod_id; });
-    if(iter == loadorders_[current_profile_]->end())
-      continue;
-    new_loadorder->emplace_back(iter->lock());
-    placed.insert(mod_id);
+    const auto node = weak.lock();
+    if(node && !node->getData()->isSeparator)
+    {
+      slots.push_back(node);
+      mods.emplace(node->getData()->id, node->getData());
+    }
   }
-  // Then every remaining mod, preserving its current relative order.
-  for(auto iter = loadorders_[current_profile_]->begin();
-      iter != loadorders_[current_profile_]->end();
-      ++iter)
-  {
-    const int mod_id = iter->lock()->id;
-    if(placed.contains(mod_id))
-      continue;
-    new_loadorder->emplace_back(iter->lock());
-    placed.insert(mod_id);
-  }
-  loadorders_[current_profile_] = new_loadorder;
+  std::vector<std::shared_ptr<DeployerEntry>> ordered;
+  for(int id : ordered_mod_ids)
+    if(auto mod = mods.extract(id))
+      ordered.push_back(mod.mapped());
+  for(const auto& node : slots)
+    if(mods.erase(node->getData()->id))
+      ordered.push_back(node->getData());
+  if(ordered.size() != slots.size())
+    throw std::runtime_error("Duplicate mod IDs in load order.");
+  for(size_t i = 0; i < slots.size(); i++)
+    slots[i]->setData(ordered[i]);
 }
 
 std::vector<std::vector<int>> Deployer::getConflictGroups() const
@@ -1010,7 +1009,7 @@ std::optional<bool> Deployer::getModStatus(int mod_id)
   auto iter = str::find_if(loadorders_[current_profile_]->begin(),
                             loadorders_[current_profile_]->end(),
                            [mod_id](auto entry) { return entry.lock()->id == mod_id; });
-  if(iter == loadorders_[current_profile_]->end())
+  if(iter == loadorders_[current_profile_]->end() || iter->lock()->isSeparator)
     return {};
   return { static_pointer_cast<DeployerModInfo>((*iter).lock())->enabled };
 }
@@ -1244,8 +1243,8 @@ Deployer::HealthCheckResult Deployer::runHealthCheck(
   std::vector<int> loadorder;
   for(auto const& lo : *loadorders_[current_profile_])
   {
-    auto mod_info = std::static_pointer_cast<DeployerModInfo>(lo.lock());
-    if(mod_info && !mod_info->isSeparator && mod_info->enabled)
+    const auto mod_info = lo.lock();
+    if(mod_info && !mod_info->isSeparator && std::static_pointer_cast<DeployerModInfo>(mod_info)->enabled)
       loadorder.push_back(mod_info->id);
   }
   const std::set<int> enabled_mods(loadorder.begin(), loadorder.end());
