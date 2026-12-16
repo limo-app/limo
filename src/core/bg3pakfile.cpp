@@ -109,14 +109,14 @@ bool Bg3PakFile::pluginConflictsWith(const std::string& plugin_uuid,
   const auto dir = iter->getDirectory();
   const auto other_dir = other_iter->getDirectory();
   std::vector<std::string> plugin_files;
-  std::string prefix = "Mods/" + dir;
+  std::string prefix = "Mods/" + dir + "/";
   for(const auto& file : file_list_)
   {
     if(file.string().starts_with(prefix))
       plugin_files.push_back(pu::getRelativePath(file, prefix));
   }
   std::vector<std::string> other_plugin_files;
-  prefix = "Mods/" + other_dir;
+  prefix = "Mods/" + other_dir + "/";
   for(const auto& file : other_file.file_list_)
   {
     if(file.string().starts_with(prefix))

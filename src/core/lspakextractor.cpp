@@ -3,6 +3,7 @@
 #include <format>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <lz4.h>
 #include <vector>
 #include <zstd.h>
@@ -29,7 +30,8 @@ void LsPakExtractor::init()
       std::format("Archive too small to contain a valid header ({} bytes).", archive_size));
 
   header_ = std::make_unique<LsPakHeader>();
-  file.read(reinterpret_cast<char*>(header_.get()), sizeof(LsPakHeader));
+  if(!file.read(reinterpret_cast<char*>(header_.get()), sizeof(LsPakHeader)))
+    throw std::runtime_error("Could not read the complete archive header.");
 
   if(static_cast<unsigned int>(header_->magic_number) != LS_PAK_MAGIC_HEADER_NUMBER)
     throw std::runtime_error(std::format("Unknown file format with magic number: {}",
@@ -73,6 +75,8 @@ std::string LsPakExtractor::extractData(unsigned long offset,
   // Reject implausibly large declared sizes before allocating any output buffer.
   // Individual files are small XML documents; the file-list path passes its own
   // (already bounded) cap.
+  if(compression_type == COMPRESSION_NONE)
+    uncompressed_size = length;
   if(static_cast<uint64_t>(uncompressed_size) > max_uncompressed_size)
     throw std::runtime_error(std::format(
       "Uncompressed file size is too large: {}B (cap {}B).", uncompressed_size, max_uncompressed_size));
@@ -91,19 +95,22 @@ std::string LsPakExtractor::extractData(unsigned long offset,
       std::format("Data region [offset={}, length={}] exceeds archive size {}.",
                   offset, length, archive_size));
 
+  if(compression_type == COMPRESSION_LZ4 && length > std::numeric_limits<int>::max())
+    throw std::runtime_error("Compressed block exceeds the LZ4 input size range.");
   std::vector<char> input_buffer(length);
   file.seekg(offset);
-  file.read(input_buffer.data(), length);
+  if(!file.read(input_buffer.data(), length))
+    throw std::runtime_error("Could not read the complete data block.");
 
   if(compression_type == COMPRESSION_NONE)
     return { input_buffer.data(), length };
   else if(compression_type == COMPRESSION_LZ4)
   {
     std::vector<char> output_buffer(uncompressed_size);
-    int ret_code = LZ4_decompress_safe_partial(
-      input_buffer.data(), output_buffer.data(), length, uncompressed_size, uncompressed_size);
-    if(ret_code < 0)
-      throw std::runtime_error(std::format("LZ4 decompression failed with code: {}", ret_code));
+    const int decoded =
+      LZ4_decompress_safe(input_buffer.data(), output_buffer.data(), length, uncompressed_size);
+    if(decoded < 0 || static_cast<unsigned int>(decoded) != uncompressed_size)
+      throw std::runtime_error("Invalid LZ4 data or decompressed size.");
 
     return { output_buffer.data(), uncompressed_size };
   }
@@ -114,8 +121,8 @@ std::string LsPakExtractor::extractData(unsigned long offset,
                                                uncompressed_size,
                                                reinterpret_cast<const void*>(input_buffer.data()),
                                                input_buffer.size());
-    if(ZSTD_isError(actual_size))
-      throw std::runtime_error(std::format("zstd decompression failed with code: {}", actual_size));
+    if(ZSTD_isError(actual_size) || actual_size != uncompressed_size)
+      throw std::runtime_error("Invalid zstd data or decompressed size.");
     return { output_buffer.data(), uncompressed_size };
   }
   else if(compression_type == COMPRESSION_ZLIB)
@@ -142,7 +149,7 @@ std::string LsPakExtractor::extractData(unsigned long offset,
     return { output_buffer.data(), uncompressed_size };
   }
   else
-    throw std::runtime_error(std::format("Unsopported compression type: {}", compression_type));
+    throw std::runtime_error(std::format("Unsupported compression type: {}", compression_type));
 }
 
 std::vector<std::filesystem::path> LsPakExtractor::getFileList()
@@ -153,8 +160,6 @@ std::vector<std::filesystem::path> LsPakExtractor::getFileList()
     // f.path is a fixed char[256] that may not be null-terminated; bound the
     // length explicitly to avoid an out-of-bounds read.
     const std::string path_str(f.path, ::strnlen(f.path, sizeof(f.path)));
-    if(path_str.empty())
-      continue;
     path_list.emplace_back(path_str);
   }
   return path_list;
@@ -192,11 +197,10 @@ unsigned int LsPakExtractor::readFileList(uint64_t archive_size)
 
   file.seekg(static_cast<std::streamoff>(file_list_offset));
 
-  std::vector<char> buffer(4);
-  file.read(buffer.data(), 4);
-  uint32_t num_files = *reinterpret_cast<uint32_t*>(buffer.data());
-  file.read(buffer.data(), 4);
-  uint32_t compressed_size = *reinterpret_cast<uint32_t*>(buffer.data());
+  uint32_t num_files = 0;
+  uint32_t compressed_size = 0;
+  file.read(reinterpret_cast<char*>(&num_files), sizeof(num_files));
+  file.read(reinterpret_cast<char*>(&compressed_size), sizeof(compressed_size));
   if(!file)
     throw std::runtime_error("Unexpected end of archive while reading the file-list header.");
 
@@ -247,8 +251,10 @@ unsigned int LsPakExtractor::readFileList(uint64_t archive_size)
   for(uint32_t i = 0; i < num_files; ++i)
   {
     const uint64_t entry_offset = static_cast<uint64_t>(i) * sizeof(LsPakFileListEntry);
-    LsPakFileListEntry entry =
-      *reinterpret_cast<const LsPakFileListEntry*>(data.data() + entry_offset);
+    LsPakFileListEntry entry;
+    std::memcpy(&entry, data.data() + entry_offset, sizeof(entry));
+    if(entry.path[0] == '\0')
+      throw std::runtime_error(std::format("File list entry {} has no path.", i));
 
     // Validate that each entry's data region lies within the archive.
     // Copy packed fields to locals to avoid taking references to misaligned members.

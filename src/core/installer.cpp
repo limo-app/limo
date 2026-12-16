@@ -296,14 +296,12 @@ unsigned long Installer::install(const sfs::path& source,
       }
       else
       {
-        if(pu::exists(destination / dest_file) && !sfs::is_directory(destination / dest_file))
-          sfs::remove(destination / dest_file);
+        auto target = destination / dest_file;
         if(!dest_file.has_filename())
-          pu::copyOrMoveFiles(
-            tmp_dir / actual_source, destination / source_file.filename(), contains_no_duplicates);
-        else
-          pu::copyOrMoveFiles(
-            tmp_dir / actual_source, destination / dest_file, contains_no_duplicates);
+          target /= source_file.filename();
+        if(pu::exists(target) && !sfs::is_directory(target))
+          sfs::remove(target);
+        pu::copyOrMoveFiles(tmp_dir / actual_source, target, contains_no_duplicates);
       }
     }
     sfs::remove_all(tmp_dir);
@@ -475,17 +473,21 @@ std::vector<std::pair<sfs::path, bool>> Installer::getArchiveFileNames(const sfs
     return file_names;
   }
 
-  struct archive* source;
-  struct archive_entry* entry;
-  source = archive_read_new();
-  archive_read_support_filter_all(source);
-  archive_read_support_format_all(source);
-  if(archive_read_open_filename(source, path.string().c_str(), 10240) != ARCHIVE_OK)
+  std::unique_ptr<archive, decltype(&archive_read_free)> source(archive_read_new(),
+                                                              archive_read_free);
+  if(!source)
+    throw CompressionError("Could not allocate archive reader.");
+  archive_read_support_filter_all(source.get());
+  archive_read_support_format_all(source.get());
+  if(archive_read_open_filename(source.get(), path.c_str(), 10240) != ARCHIVE_OK)
     throw CompressionError("Could not open archive file.");
-  while(archive_read_next_header(source, &entry) == ARCHIVE_OK)
+  archive_entry* entry = nullptr;
+  for(int code; (code = archive_read_next_header(source.get(), &entry)) != ARCHIVE_EOF;)
+  {
+    if(code != ARCHIVE_OK || !archive_entry_pathname(entry))
+      throw CompressionError("Parsing of archive failed.");
     file_names.emplace_back(archive_entry_pathname(entry), archive_entry_filetype(entry) == AE_IFDIR);
-  if(archive_read_free(source) != ARCHIVE_OK)
-    throw CompressionError("Parsing of archive failed.");
+  }
   return file_names;
 }
 
@@ -497,15 +499,13 @@ void Installer::pruneToSelection(const sfs::path& extract_dir,
   if(selected_files.empty() || !sfs::is_directory(extract_dir))
     return;
 
-  // Normalize the selection. Archive directory entries may carry a trailing
-  // slash (e.g. "foo/"), which std::filesystem treats as distinct from "foo";
-  // lexically_normal() collapses these so comparisons against the walked tree
-  // are consistent. Empty/"." entries (e.g. the archive root) are dropped, as
-  // selecting the root means "keep everything".
+  // lexically_normal preserves a trailing slash, but directory iterators omit it.
   std::set<sfs::path> selection;
   for(const auto& raw : selected_files)
   {
-    const auto normalized = raw.lexically_normal();
+    auto normalized = raw.lexically_normal();
+    if(!normalized.has_filename())
+      normalized = normalized.parent_path();
     if(normalized.empty() || normalized == ".")
       return; // root selected -> keep everything, nothing to prune
     selection.insert(normalized);
@@ -563,8 +563,8 @@ void Installer::pruneToSelection(const sfs::path& extract_dir,
     const auto rel = sfs::path(pu::getRelativePath(dir, extract_dir)).lexically_normal();
     if(is_selected_or_under_selection(rel))
       continue; // explicitly selected directory subtree: keep even if empty
-    if(pu::directoryIsEmpty(dir))
-      sfs::remove_all(dir);
+    if(sfs::is_empty(dir))
+      sfs::remove(dir);
   }
 }
 
@@ -626,15 +626,14 @@ std::tuple<int, std::string, std::string> Installer::detectInstallerSignature(
 void Installer::cleanupFailedInstallation(const sfs::path& staging_dir, int mod_id)
 {
   if(mod_id >= 0)
-      sfs::remove_all(staging_dir / std::to_string(mod_id));
+    sfs::remove_all(staging_dir / std::to_string(mod_id));
+  const std::regex temporary_name(EXTRACT_TMP_DIR + R"(\d+)");
   for(const auto& dir_entry : sfs::directory_iterator(staging_dir))
   {
-    if(!dir_entry.is_directory())
-      continue;
-    if(dir_entry.path().extension() == MOVE_EXTENSION)
-      sfs::remove_all(dir_entry.path());
-    std::regex tmp_dir_regex(EXTRACT_TMP_DIR + R"(\d+)");
-    if(std::regex_search(dir_entry.path().filename().string(), tmp_dir_regex))
+    auto name = dir_entry.path().filename();
+    if(name.extension() == "." + MOVE_EXTENSION)
+      name = name.stem();
+    if(dir_entry.is_directory() && std::regex_match(name.string(), temporary_name))
       sfs::remove_all(dir_entry.path());
   }
 }
@@ -1099,7 +1098,7 @@ void Installer::extractOmodArchive(const sfs::path& source_path, const sfs::path
       int shift = 0;
       while(true)
       {
-        if(!remaining(1) || shift > 35)
+        if(!remaining(1) || (shift == 28 && static_cast<unsigned char>(data[pos]) > 0x07))
         {
           ok = false;
           return {};
