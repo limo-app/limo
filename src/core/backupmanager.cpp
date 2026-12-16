@@ -78,6 +78,8 @@ void BackupManager::addBackup(int target_id, const std::string& name, int source
 
 void BackupManager::removeTarget(int target_id)
 {
+  if(target_id < 0 || target_id >= targets_.size())
+    throw std::runtime_error(std::format("Invalid target id: {}", target_id));
   for(int backup = 0; backup < targets_[target_id].backup_names.size(); backup++)
   {
     if(backup == targets_[target_id].active_members[cur_profile_])
@@ -254,27 +256,27 @@ int BackupManager::getNumTargets()
 
 int BackupManager::getNumBackups(int target_id)
 {
-  return targets_[target_id].backup_names.size();
+  return targets_.at(target_id).backup_names.size();
 }
 
 void BackupManager::setBackupName(int target_id, int backup_id, const std::string& name)
 {
-  targets_[target_id].backup_names[backup_id] = name;
+  targets_.at(target_id).backup_names.at(backup_id) = name;
   updateSettings();
 }
 
 void BackupManager::setBackupTargetName(int target_id, const std::string& name)
 {
-  targets_[target_id].target_name = name;
+  targets_.at(target_id).target_name = name;
   updateSettings();
 }
 
 void BackupManager::overwriteBackup(int target_id, int source_backup, int dest_backup)
 {
-  if(source_backup == dest_backup)
-    return;
   const auto source_path = getBackupPath(target_id, source_backup);
   const auto dest_path = getBackupPath(target_id, dest_backup);
+  if(source_backup == dest_backup)
+    return;
   const pu::TemporaryDirectory temp(dest_path.parent_path());
   const auto replacement = temp.path / "backup";
   pu::reflinkOrCopy(source_path, replacement);
@@ -459,8 +461,11 @@ sfs::path BackupManager::getBackupPath(const sfs::path& path, int backup) const
 
 sfs::path BackupManager::getBackupPath(int target, int backup) const
 {
-  sfs::path file_path = targets_[target].path;
-  if(targets_[target].active_members[cur_profile_] == backup)
+  const auto& info = targets_.at(target);
+  if(backup < 0 || backup >= info.backup_names.size())
+    throw std::runtime_error(std::format("Invalid backup id: {} for target: {}", backup, target));
+  const auto& file_path = info.path;
+  if(info.active_members.at(cur_profile_) == backup)
     return file_path;
   return getBackupPath(file_path, backup);
 }

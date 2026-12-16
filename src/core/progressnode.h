@@ -94,7 +94,7 @@ public:
 
 private:
   /*! \brief This nodes id. */
-  int id_;
+  int id_ = 0;
   /*! \brief Current step in this task. Only used for leaf nodes. */
   uint64_t cur_step_ = 0;
   /*! \brief Number of total steps in this task. Only used for leaf nodes. */

@@ -250,16 +250,16 @@ private:
   /*! \brief Path to the executable of the tool. */
   std::filesystem::path executable_path_;
   /*! \brief Runtime used to run the tool. */
-  Runtime runtime_;
+  Runtime runtime_ = native;
   /*! \brief If runtime is proton or steam: Whether to use the flatpak version. */
-  bool use_flatpak_runtime_;
+  bool use_flatpak_runtime_ = false;
   /*! \brief If runtime is wine: Path to the wine prefix. */
   std::filesystem::path prefix_path_;
   /*!
    *  \brief If runtime is proton: ID of the steam app containing the proton prefix.
    *  If runtime is Steam: ID of the steam app to run.
    */
-  int steam_app_id_;
+  int steam_app_id_ = -1;
   /*! \brief Working directory in which to run the command. */
   std::filesystem::path working_directory_;
   /*! \brief Maps environment variables to their values. */
