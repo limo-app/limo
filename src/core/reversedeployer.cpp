@@ -83,7 +83,12 @@ std::map<int, unsigned long> ReverseDeployer::deploy(std::optional<ProgressNode*
     const int cur_profile = current_profile_;
     current_profile_ = deployed_profile_;
     if(separate_profile_dirs_)
-      updateManagedFiles(false, { &(*progress_node)->child(1) });
+    {
+      if(progress_node)
+        updateManagedFiles(false, &(*progress_node)->child(1));
+      else
+        updateManagedFiles(false);
+    }
     unDeploy();
     current_profile_ = cur_profile;
   }
@@ -107,13 +112,31 @@ void ReverseDeployer::unDeploy(std::optional<ProgressNode*> progress_node)
   if(deployed_profile_ < 0 || deployed_profile_ >= managed_files_.size())
     return;
 
-  for(const auto& [path, _] : managed_files_[deployed_profile_])
+  for(const auto& [path, enabled] : deployed_loadorder_)
   {
-    const sfs::path full_dest_path = dest_path_ / path;
-    sfs::remove(full_dest_path);
+    const auto target = dest_path_ / path;
+    if(!enabled || !managed_files_[deployed_profile_].contains(path) || !pu::exists(target))
+      continue;
+    const auto source = getSourcePath(path, deployed_profile_);
+    if(sfs::is_symlink(target))
+    {
+      if(sfs::read_symlink(target) != source)
+        throw std::runtime_error("Unexpected link at " + target.string());
+    }
+    else if(!sfs::exists(source) || !sfs::equivalent(source, target))
+    {
+      // Save edits made to a deployed copy before removing the live file.
+      sfs::create_directories(source.parent_path());
+      const pu::TemporaryDirectory pending(source.parent_path());
+      const auto saved = pending.path / "saved";
+      pu::reflinkOrCopyFile(target, saved);
+      sfs::rename(saved, source);
+    }
+    sfs::remove(target);
   }
   deployed_profile_ = -1;
   deployed_loadorder_.clear();
+  writeManagedFiles();
 }
 
 void ReverseDeployer::swapChild(int from_index, int to_index)
@@ -136,7 +159,7 @@ void ReverseDeployer::setModStatus(int mod_id, bool status)
 
 std::vector<std::vector<int>> ReverseDeployer::getConflictGroups() const
 {
-  std::vector<int> group(managed_files_.size());
+  std::vector<int> group(current_loadorder_.size());
   str::iota(group.begin(), group.end(), 0);
   return { group };
 }
@@ -152,41 +175,77 @@ std::vector<std::string> ReverseDeployer::getModNames() const
 
 void ReverseDeployer::addProfile(int source)
 {
-  managed_files_.push_back({});
-  if(source != -1)
+  if(source >= 0 && source < managed_files_.size())
   {
-    managed_files_.back() = managed_files_[source];
     if(separate_profile_dirs_)
-      sfs::create_directories(source_path_ / std::to_string(managed_files_.size() - 1));
+    {
+      const auto from = source_path_ / std::to_string(source);
+      const auto to = source_path_ / std::to_string(managed_files_.size());
+      if(pu::exists(to))
+        throw std::runtime_error("Profile directory already exists: " + to.string());
+      if(sfs::exists(from))
+      {
+        try
+        {
+          sfs::copy(from, to, sfs::copy_options::recursive | sfs::copy_options::copy_symlinks);
+        }
+        catch(...)
+        {
+          sfs::remove_all(to);
+          throw;
+        }
+      }
+    }
+    managed_files_.push_back(managed_files_[source]);
   }
+  else
+    managed_files_.emplace_back();
   writeManagedFiles();
 }
 
 void ReverseDeployer::removeProfile(int profile)
 {
+  if(profile < 0 || profile >= managed_files_.size() || managed_files_.size() == 1)
+    return;
+  const bool remove_deployed = profile == deployed_profile_;
   if(separate_profile_dirs_)
   {
-    if(profile == deployed_profile_)
-    {
-      int cur_profile = current_profile_;
-      current_profile_ = profile;
+    if(remove_deployed)
       unDeploy();
-      current_profile_ = cur_profile;
-    }
     sfs::remove_all(source_path_ / std::to_string(profile));
-    for(int prof = profile + 1; prof < managed_files_.size() - 1; prof++)
+    for(int prof = profile + 1; prof < managed_files_.size(); prof++)
     {
       if(pu::exists(source_path_ / std::to_string(prof)))
         sfs::rename(source_path_ / std::to_string(prof), source_path_ / std::to_string(prof - 1));
     }
   }
 
+  if(deployed_profile_ > profile)
+  {
+    deployed_profile_--;
+    // Only retarget links still pointing at the old profile directory.
+    if(separate_profile_dirs_ && deploy_mode_ == sym_link)
+    {
+      for(const auto& [path, enabled] : deployed_loadorder_)
+      {
+        const auto link = dest_path_ / path;
+        if(enabled && sfs::is_symlink(link) &&
+           sfs::read_symlink(link) == getSourcePath(path, deployed_profile_ + 1))
+        {
+          sfs::remove(link);
+          sfs::create_symlink(getSourcePath(path, deployed_profile_), link);
+        }
+      }
+    }
+  }
+  else if(deployed_profile_ == profile)
+    deployed_profile_ = 0;
   managed_files_.erase(managed_files_.begin() + profile);
   if(profile == current_profile_)
   {
     current_profile_ = 0;
     updateCurrentLoadorder();
-    if(separate_profile_dirs_)
+    if(separate_profile_dirs_ && remove_deployed)
       deployManagedFiles();
   }
   else if(profile < current_profile_)
@@ -214,8 +273,9 @@ std::shared_ptr<TreeItem<DeployerEntry>> ReverseDeployer::getLoadorder()
   std::shared_ptr<TreeItem<DeployerEntry>> loadorder = std::make_shared<TreeItem<DeployerEntry>>(
     std::make_shared<DeployerEntry>(true, "Root"),
     nullptr);
-  for(const auto& [i, enabled] : str::enumerate_view(current_loadorder_ | std::views::values))
-    loadorder->emplace_back(std::make_shared<DeployerModInfo>(i, "", "", enabled));
+  for(const auto& [i, entry] : str::enumerate_view(current_loadorder_))
+    loadorder->emplace_back(
+      std::make_shared<DeployerModInfo>(false, entry.first.string(), "", i, entry.second));
   return loadorder;
 }
 
@@ -424,7 +484,7 @@ void ReverseDeployer::updateDeployedFilesForMod(int mod_id,
 void ReverseDeployer::updateIgnoredFiles(bool write)
 {
   log_(Log::LOG_DEBUG, std::format("Deployer {}: Updating ignored files...", name_));
-  ignored_files_.clear();
+  ignored_paths_.clear();
   updateFilesInDir(dest_path_, {}, {}, true);
   if(write)
     writeIgnoredFiles();
@@ -432,16 +492,19 @@ void ReverseDeployer::updateIgnoredFiles(bool write)
 
 void ReverseDeployer::deleteIgnoredFiles()
 {
-  ignored_files_.clear();
+  ignored_paths_.clear();
   for(int prof = 0; prof < managed_files_.size(); prof++)
   {
     const sfs::path source_dir = getSourcePath("", prof);
+    if(!sfs::is_directory(source_dir))
+      continue;
     for(const auto& dir_entry : sfs::recursive_directory_iterator(source_dir))
     {
       if(dir_entry.is_directory())
         continue;
       const sfs::path relative_path = pu::getRelativePath(dir_entry.path(), source_dir);
-      if(!managed_files_[prof].contains(relative_path))
+      if(relative_path != managed_files_name_ && relative_path != deployed_loadorder_name_ &&
+         relative_path != ignore_list_file_name_ && !managed_files_[prof].contains(relative_path))
         managed_files_[prof][relative_path] = true;
     }
   }
@@ -452,11 +515,11 @@ void ReverseDeployer::deleteIgnoredFiles()
 
 std::vector<std::string> ReverseDeployer::getIgnoredFiles() const
 {
-  std::vector<std::string> ignored_files_vector;
-  ignored_files_vector.reserve(ignored_files_.size());
-  for(const auto& file : ignored_files_)
-    ignored_files_vector.push_back(file);
-  return ignored_files_vector;
+  std::vector<std::string> ignored_paths_vector;
+  ignored_paths_vector.reserve(ignored_paths_.size());
+  for(const auto& file : ignored_paths_)
+    ignored_paths_vector.push_back(file);
+  return ignored_paths_vector;
 }
 
 void ReverseDeployer::enableSeparateDirs(bool enabled)
@@ -533,7 +596,7 @@ bool ReverseDeployer::usesSeparateDirs() const
 
 int ReverseDeployer::getNumIgnoredFiles() const
 {
-  return ignored_files_.size();
+  return ignored_paths_.size();
 }
 
 int ReverseDeployer::getNumProfiles() const
@@ -582,16 +645,33 @@ void ReverseDeployer::addModToIgnoreList(int mod_id)
 
   sfs::path relative_path = current_loadorder_[mod_id].first;
   const sfs::path source_path = getSourcePath(relative_path, current_profile_);
+  const auto target = dest_path_ / relative_path;
+  // A disabled file may exist only in staging. Replace our own link atomically,
+  // and keep any edits made to a deployed copy.
+  const bool own_link = sfs::is_symlink(target) && sfs::read_symlink(target) == source_path;
+  if(!pu::exists(target) || own_link)
+  {
+    sfs::create_directories(target.parent_path());
+    const pu::TemporaryDirectory temp(target.parent_path());
+    const auto restored = temp.path / "restored";
+    pu::reflinkOrCopy(source_path, restored);
+    sfs::rename(restored, target);
+  }
+  else if(sfs::is_symlink(target) || !sfs::is_regular_file(target) ||
+          (separate_profile_dirs_ && deployed_profile_ != current_profile_) ||
+          !str::any_of(deployed_loadorder_, [&](const auto& file)
+                       { return file.first == relative_path && file.second; }))
+    throw std::runtime_error("Cannot restore ignored file over " + target.string());
   sfs::remove(source_path);
+  std::erase_if(deployed_loadorder_, [&](const auto& entry) { return entry.first == relative_path; });
 
   current_loadorder_.erase(current_loadorder_.begin() + mod_id);
   for(int prof = 0; prof < managed_files_.size(); prof++)
   {
-    if((prof == current_profile_ || !separate_profile_dirs_) &&
-       managed_files_[prof].contains(relative_path))
-      managed_files_[current_profile_].erase(relative_path);
+    // The ignore list is global. Keep other profiles' staged files for recovery.
+    managed_files_[prof].erase(relative_path);
   }
-  ignored_files_.insert(relative_path);
+  ignored_paths_.insert(relative_path);
   writeIgnoredFiles();
   writeManagedFiles();
 }
@@ -606,7 +686,7 @@ std::vector<std::vector<int>> ReverseDeployer::getValidModActions() const
 
 void ReverseDeployer::readIgnoredFiles()
 {
-  ignored_files_.clear();
+  ignored_paths_.clear();
   const sfs::path ignored_list_path = dest_path_ / ignore_list_file_name_;
   std::ifstream file(ignored_list_path, std::ios::binary);
   if(!file.is_open())
@@ -614,13 +694,13 @@ void ReverseDeployer::readIgnoredFiles()
   Json::Value json_object;
   file >> json_object;
   for(int i = 0; i < json_object["ignored_files"].size(); i++)
-    ignored_files_.insert(json_object["ignored_files"][i].asString());
+    ignored_paths_.insert(json_object["ignored_files"][i].asString());
 }
 
 void ReverseDeployer::writeIgnoredFiles() const
 {
   Json::Value json_object;
-  for(const auto& [i, file] : str::enumerate_view(ignored_files_))
+  for(const auto& [i, file] : str::enumerate_view(ignored_paths_))
     json_object["ignored_files"][(int)i] = file;
 
   const sfs::path ignored_list_path = dest_path_ / ignore_list_file_name_;
@@ -638,7 +718,7 @@ bool ReverseDeployer::isPathWithinBase(const sfs::path& relative_path, const sfs
   const sfs::path normalized_base = base.lexically_normal();
   // Ensure the normalized path is a descendant of base (no '..' escape).
   const auto rel = normalized.lexically_relative(normalized_base);
-  if(rel.empty())
+  if(rel.empty() || rel == ".")
     return false;
   const std::string first = rel.begin()->string();
   return first != "..";
@@ -700,6 +780,8 @@ void ReverseDeployer::readManagedFiles()
       managed_files_[prof][path] = enabled;
     }
   }
+  if(deployed_profile_ < 0 || deployed_profile_ >= managed_files_.size())
+    deployed_profile_ = -1;
   deployed_loadorder_.clear();
   for(int i = 0; i < json_object["deployed_loadorder"].size(); i++)
   {
@@ -773,6 +855,8 @@ int ReverseDeployer::updateFilesInDir(const sfs::path& target_dir,
 
   for(const auto& dir_entry : sfs::directory_iterator(target_dir))
   {
+    if(dir_entry.is_symlink() && dir_entry.is_directory())
+      continue;
     if(dir_entry.is_directory())
       dirs.push_back(dir_entry.path());
     else
@@ -789,7 +873,7 @@ int ReverseDeployer::updateFilesInDir(const sfs::path& target_dir,
     if(file_name == deployed_files_name_ || file_name == ignore_list_file_name_ ||
        file_name.extension() == backup_extension_ || file_name == managed_dir_file_name_)
       continue;
-    if(ignored_files_.contains(path_relative_to_target) || current_deployed_files.contains(file))
+    if(ignored_paths_.contains(path_relative_to_target) || current_deployed_files.contains(file))
     {
       if(current_profile_ > -1 && current_profile_ < managed_files_.size() &&
          managed_files_[current_profile_].contains(path_relative_to_target))
@@ -797,7 +881,7 @@ int ReverseDeployer::updateFilesInDir(const sfs::path& target_dir,
       continue;
     }
     if(update_ignored_files)
-      ignored_files_.insert(path_relative_to_target);
+      ignored_paths_.insert(path_relative_to_target);
     else
     {
       if(!separate_profile_dirs_)
@@ -912,6 +996,7 @@ void ReverseDeployer::deployManagedFiles()
     if(!enabled)
       continue;
 
+    sfs::create_directories(full_dest_path.parent_path());
     if(deploy_mode_ == hard_link)
       sfs::create_hard_link(full_source_path, full_dest_path);
     else if(deploy_mode_ == sym_link)

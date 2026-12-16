@@ -50,9 +50,26 @@ std::map<int, unsigned long> PluginDeployer::deploy(const std::vector<int>& load
   return {};
 }
 
+void PluginDeployer::movePlugin(int from, int to)
+{
+  if(from == to || from < 0 || to < 0 || from >= plugins_.size() || to >= plugins_.size())
+    return;
+  const auto move = [from, to](auto& entries) {
+    auto first = entries.begin() + std::min(from, to);
+    auto last = entries.begin() + std::max(from, to) + 1;
+    std::rotate(first, from < to ? first + 1 : last - 1, last);
+  };
+  move(plugins_);
+  if(tags_.size() == plugins_.size())
+    move(tags_);
+  writePluginTags();
+  writePlugins();
+}
+
 void PluginDeployer::swapChild(int from_index, int to_index)
 {
-  if(to_index == from_index || to_index < 0 || to_index >= plugins_.size())
+  if(to_index == from_index || from_index < 0 || from_index >= plugins_.size() ||
+     to_index < 0 || to_index >= plugins_.size())
     return;
   iter_swap(plugins_.begin() + to_index, plugins_.begin() + from_index);
   if(tags_.size() == plugins_.size())
@@ -95,7 +112,7 @@ void PluginDeployer::addProfile(int source)
     saveSettings();
     return;
   }
-  if(source >= 0 && source <= num_profiles_ && num_profiles_ > 1 && source != current_profile_)
+  if(source >= 0 && source < num_profiles_ && source != current_profile_)
   {
     sfs::copy(dest_path_ / (hideFile(plugin_file_name_) + EXTENSION + std::to_string(source)),
               dest_path_ /
@@ -113,14 +130,42 @@ void PluginDeployer::addProfile(int source)
 
 void PluginDeployer::removeProfile(int profile)
 {
-  if(profile >= num_profiles_ || profile < 0)
+  removeProfileFiles(profile, { hideFile(plugin_file_name_) });
+}
+
+void PluginDeployer::removeProfileFiles(int profile, const std::vector<std::string>& prefixes)
+{
+  if(profile < 0 || profile >= num_profiles_ || num_profiles_ == 1)
     return;
-  std::string plugin_file = hideFile(plugin_file_name_) + EXTENSION + std::to_string(profile);
+  const auto stored_path = [&](const std::string& prefix, int id)
+  { return dest_path_ / (prefix + EXTENSION + std::to_string(id)); };
+
+  // Check every file before moving any of the paired LOOT files.
+  for(const auto& prefix : prefixes)
+  {
+    for(int id = 0; id < num_profiles_; id++)
+    {
+      if(id != current_profile_ && id != profile && !sfs::exists(stored_path(prefix, id)))
+        throw std::runtime_error("Missing plugin profile: " + stored_path(prefix, id).string());
+    }
+  }
   if(profile == current_profile_)
-    setProfile(0);
-  else if(profile < current_profile_)
-    setProfile(current_profile_ - 1);
-  sfs::remove(dest_path_ / plugin_file);
+  {
+    setProfile(profile == 0 ? 1 : 0);
+    if(current_profile_ == profile || num_profiles_ == 1)
+      throw std::runtime_error("Could not activate a replacement plugin profile.");
+  }
+
+  // The active profile uses the live files and has no numbered copies.
+  for(const auto& prefix : prefixes)
+  {
+    sfs::remove(stored_path(prefix, profile));
+    for(int id = profile + 1; id < num_profiles_; id++)
+      if(id != current_profile_)
+        sfs::rename(stored_path(prefix, id), stored_path(prefix, id - 1));
+  }
+  if(current_profile_ > profile)
+    current_profile_--;
   num_profiles_--;
   saveSettings();
 }

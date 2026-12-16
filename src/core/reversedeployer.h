@@ -301,7 +301,7 @@ private:
   /*! \brief Contains all files and their enabled status for the currently deployed load order. */
   std::vector<std::pair<std::filesystem::path, bool>> deployed_loadorder_;
   /*! \brief Contains all files which should be ignored by this deployer. */
-  std::unordered_set<std::string> ignored_files_;
+  std::unordered_set<std::string> ignored_paths_;
   /*! \brief Currently deployed profile. */
   int deployed_profile_ = -1;
   /*! \brief If true: Store files on a per profile basis. Else: All profiles use the same files. */

@@ -77,7 +77,7 @@ void LootDeployer::addProfile(int source)
   // Overwrite any stale backup files left from a previously removed profile so creating a profile
   // doesn't fail with a "file already exists" error (limo-app/limo#131).
   const auto copy_opts = sfs::copy_options::overwrite_existing;
-  if(source >= 0 && source <= num_profiles_ && num_profiles_ > 1)
+  if(source >= 0 && source < num_profiles_ && source != current_profile_)
   {
     sfs::copy(dest_path_ / ("." + plugin_file_name_ + EXTENSION + std::to_string(source)),
               dest_path_ / ("." + plugin_file_name_ + EXTENSION + std::to_string(num_profiles_)),
@@ -103,18 +103,7 @@ void LootDeployer::addProfile(int source)
 
 void LootDeployer::removeProfile(int profile)
 {
-  if(profile >= num_profiles_ || profile < 0)
-    return;
-  std::string plugin_file = "." + plugin_file_name_ + EXTENSION + std::to_string(profile);
-  std::string loadorder_file = "." + app_plugin_file_name_ + EXTENSION + std::to_string(profile);
-  if(profile == current_profile_)
-    setProfile(0);
-  else if(profile < current_profile_)
-    setProfile(current_profile_ - 1);
-  sfs::remove(dest_path_ / plugin_file);
-  sfs::remove(dest_path_ / loadorder_file);
-  num_profiles_--;
-  saveSettings();
+  removeProfileFiles(profile, { "." + plugin_file_name_, "." + app_plugin_file_name_ });
 }
 
 void LootDeployer::setProfile(int profile)

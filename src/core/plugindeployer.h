@@ -46,7 +46,8 @@ public:
    * \param from_index Index of mod to be moved.
    * \param to_index Destination index.
    */
-  virtual void swapChild(int from_index, int to_index) override;
+  void movePlugin(int from_index, int to_index);
+  void swapChild(int from_index, int to_index) override;
   /*!
    * \brief Enables or disables the given mod in the load order. Saves changes to disk.
    * \param mod_id Mod to be edited.
@@ -381,6 +382,9 @@ protected:
    * \return The hidden file.
    */
   std::string hideFile(const std::string& name);
+
+  /*! \brief Removes a profile and renumbers its inactive plugin files. */
+  void removeProfileFiles(int profile, const std::vector<std::string>& prefixes);
 
   /*!
    * \brief Reads the master file dependencies declared in a plugin file's header.
