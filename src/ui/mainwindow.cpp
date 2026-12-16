@@ -1044,8 +1044,7 @@ void MainWindow::setupMenus()
     ui->actionAdd_to_Ignore_List,   conflict_detail_action_,
     merge_tw3_scripts_action_,      merge_tw3_config_action_,
     cyberpunk_setup_action_,        deploy_redmods_action_,
-    ui->actionExport_Mod_List,      rename_separator_action_,
-    delete_separator_action_
+    ui->actionExport_Mod_List
   };
   std::sort(deployer_list_actions.begin(), deployer_list_actions.end(), sort_actions);
   deployer_list_menu_->addActions(deployer_list_actions);
@@ -1961,7 +1960,10 @@ void MainWindow::enableModifyDeployers(bool enabled)
   ui->undeploy_button->setEnabled(enabled);
   ui->info_deployer_list->setEnabled(enabled);
   ui->deployer_list->setEnableButtons(enabled);
-  ui->deployer_list->setEnableDragReorder(enabled);
+  rename_separator_action_->setEnabled(enabled);
+  delete_separator_action_->setEnabled(enabled);
+  ui->deployer_list->setEnableDragReorder(enabled && ui->actionmove_mod->isVisible());
+  ui->deployer_add_separator_button->setEnabled(enabled && currentDeployer() >= 0);
   add_deployer_action_->setEnabled(enabled);
   edit_deployer_action_->setEnabled(enabled);
   remove_deployer_action_->setEnabled(enabled);
@@ -2316,7 +2318,10 @@ void MainWindow::onGetDeployerInfo(DeployerInfo depl_info)
   ui->actionSort_Mods->setVisible(depl_info.supports_sorting);
   ui->actionmove_mod->setVisible(depl_info.supports_reordering);
   ui->actionAdd_to_Ignore_List->setVisible(depl_info.type == DeployerFactory::REVERSEDEPLOYER);
-  ui->deployer_list->setEnableDragReorder(depl_info.supports_reordering);
+  ui->deployer_list->setEnableDragReorder(!operations_busy_ && depl_info.supports_reordering);
+  ui->deployer_add_separator_button->setVisible(depl_info.root && depl_info.supports_expandable);
+  ui->deployer_add_separator_button->setEnabled(!operations_busy_);
+  conflict_detail_action_->setVisible(depl_info.supports_file_conflicts);
 
   for(QAction* action : deployer_mod_actions_)
   {
@@ -2517,6 +2522,7 @@ void MainWindow::onGetDeployerNames(QStringList names, bool is_new)
 {
   if(names.size() == 0)
   {
+    ui->deployer_add_separator_button->hide();
     remove_deployer_action_->setEnabled(false);
     edit_deployer_action_->setEnabled(false);
     ui->actionbrowse_deployer_files->setEnabled(false);
@@ -2528,7 +2534,6 @@ void MainWindow::onGetDeployerNames(QStringList names, bool is_new)
     remove_deployer_action_->setEnabled(true);
     edit_deployer_action_->setEnabled(true);
     ui->actionbrowse_deployer_files->setEnabled(true);
-    ui->deployer_add_separator_button->setEnabled(true);
     ui->deploy_button->setEnabled(true);
     ui->undeploy_button->setEnabled(true);
   }
@@ -2651,28 +2656,22 @@ void MainWindow::onDeployerListContextMenu(QPoint pos)
   merge_tw3_config_action_->setVisible(is_tw3);
   cyberpunk_setup_action_->setVisible(is_cp);
   deploy_redmods_action_->setVisible(is_cp);
-  // fork #10: separator actions only apply when a separator row is selected.
-  const auto sep_index = deployer_list_proxy_->mapToSource(ui->deployer_list->indexAt(pos));
-  const bool is_separator = deployer_model_->isSeparator(sep_index);
-  rename_separator_action_->setVisible(is_separator);
-  delete_separator_action_->setVisible(is_separator);
-
-  bool has_visible_actions = false;
-  for(auto&& action : deployer_list_menu_->actions())
-  {
-    if(action->isVisible())
-    {
-      has_visible_actions = true;
-      break;
-    }
-  }
-  if(!has_visible_actions)
+  const auto index = ui->deployer_list->indexAt(pos);
+  if(!index.isValid() && deployer_model_->rowCount() == 0)
     return;
-  auto idx = ui->deployer_list->indexAt(pos);
-  // Show the context menu if a row is selected, or if the deployer list has at least one entry
-  // (so "Export Mod List" is still accessible when clicking empty space) (fork #7).
-  if(idx.row() >= 0 || deployer_model_->rowCount() > 0)
-    deployer_list_menu_->exec(ui->deployer_list->mapToGlobal(pos));
+  const bool separator = deployer_model_->isSeparator(deployer_list_proxy_->mapToSource(index));
+  if(index.isValid() && !separator)
+  {
+    deployer_list_menu_->exec(ui->deployer_list->viewport()->mapToGlobal(pos));
+    return;
+  }
+
+  // A separator's row number is not a mod ID. Only offer actions valid for this context.
+  QMenu menu(this);
+  if(separator)
+    menu.addActions({ rename_separator_action_, delete_separator_action_, ui->actionmove_mod });
+  menu.addActions({ ui->actionSort_Mods, ui->actionExport_Mod_List });
+  menu.exec(ui->deployer_list->viewport()->mapToGlobal(pos));
 }
 
 void MainWindow::onAddToDeployerAccept(std::vector<int>& mod_ids, std::vector<bool> deployers)
