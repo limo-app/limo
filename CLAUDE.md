@@ -16,6 +16,7 @@ ctest --test-dir build                     # all tests
 ./build/tests/tests "[deployer]"           # one Catch2 tag
 ./build/tests/tests "Mods are being deployed"   # one test case by name
 ./run-limo.sh                              # runs build/Limo with LD_LIBRARY_PATH=~/local/lib (local libloot)
+./install-desktop-entry.sh                 # adds the local build (desktop entry + icon) to the user's app menu
 doxygen src/lmm_Doxyfile                   # docs
 ```
 

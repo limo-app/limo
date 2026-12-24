@@ -124,6 +124,14 @@ cmake -DCMAKE_BUILD_TYPE=Release -S . -B build
 cmake --build build
 ```
  
+#### (Optional) Add the local build to your application menu:
+
+```
+./install-desktop-entry.sh
+```
+
+This installs a desktop entry and icon for the current user. The entry starts Limo from this directory, so run the script again if you move it.
+
 #### (Optional) Run the tests:
 
 ```

@@ -8,3 +8,4 @@ Icon=limo
 MimeType=x-scheme-handler/nxm;
 Exec=limo %u
 Terminal=false
+StartupNotify=true
